@@ -174,7 +174,7 @@ except ImportError:
     class SirilConnectionError(Exception):
         pass
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.5.1"
 PREVIEW_MAX_W = 1600
 HIRES_MARGIN = 0.1    # extra hi-res render around the visible crop, per side (fraction)
 NAV_MAX_W = 210
@@ -1655,6 +1655,13 @@ NONSTELLAR_SATURATION_FRAC = 0.995
 NONSTELLAR_DOUBLE_MAX_ELONG = 3.0
 NONSTELLAR_DOUBLE_WAIST_HALF = 0.8
 NONSTELLAR_DOUBLE_WAIST_CORE = 0.55
+# Siril's findstar sometimes fits a huge, faint Gaussian over a patch of
+# bright nebula (FWHM of 300-1000px on Strega_v3, where real stars measure
+# <= 1.7x their reported FWHM): a reported FWHM this many times bigger than
+# the blob actually measured there is not a star - it would get a spike
+# hundreds of pixels long.
+NONSTELLAR_OVERSIZE_RATIO = 4.0
+NONSTELLAR_OVERSIZE_MIN_FWHM = 12.0
 
 
 try:
@@ -1838,14 +1845,28 @@ def measure_source_shape(luma, x, y, fwhm, clip_level=1.0, max_window=NONSTELLAR
             "mask": comp, "core_mask": core_mask, "x0": x0, "y0": y0}
 
 
+def _oversized_fit(fwhm, shape, ref_fwhm):
+    """True for a detection whose reported FWHM is far bigger than anything
+    actually there (see NONSTELLAR_OVERSIZE_RATIO): many times the blob
+    measured at that spot, or - with no measurable blob at all - many times
+    a typical star of this field."""
+    if fwhm <= NONSTELLAR_OVERSIZE_MIN_FWHM:
+        return False
+    if shape is None:
+        return fwhm > NONSTELLAR_OVERSIZE_RATIO * NONSTELLAR_UNSAT_SIZE_MULT * max(ref_fwhm, 2.0)
+    return fwhm > NONSTELLAR_OVERSIZE_RATIO * max(shape["diam"], 1.0)
+
+
 def filter_nonstellar(full_rgb, stars):
     """Drops galaxies/nebula knots/nebula edges from `stars` and merges
     multiple detections of one object (see the note above). full_rgb and
     stars must share one pixel convention; stars are (x, y, fwhm, amplitude,
     ...) tuples. Returns (kept, stats): kept in the same tuple form (a merged
     saturated star re-centred on its blob), stats a dict of counts for the
-    log ("merged", "extended", "elongated", "unsaturated", "elong_limit")."""
-    stats = {"merged": 0, "extended": 0, "elongated": 0, "unsaturated": 0, "elong_limit": None}
+    log ("merged", "oversized", "extended", "elongated", "unsaturated",
+    "elong_limit")."""
+    stats = {"merged": 0, "oversized": 0, "extended": 0, "elongated": 0, "unsaturated": 0,
+             "elong_limit": None}
     if not stars:
         return list(stars), stats
     luma = (0.299 * full_rgb[..., 0] + 0.587 * full_rgb[..., 1]
@@ -1853,6 +1874,7 @@ def filter_nonstellar(full_rgb, stars):
     h, w = luma.shape
     clip_level = float(luma.max())
     claimed = np.zeros((h, w), dtype=bool)
+    ref_fwhm = float(np.median([s[2] for s in stars]))
     # biggest first, so a blob's own best detection claims it and the
     # smaller ones sitting on the same plateau merge into it
     order = sorted(range(len(stars)), key=lambda i: (-stars[i][2], -stars[i][3]))
@@ -1864,6 +1886,12 @@ def filter_nonstellar(full_rgb, stars):
             stats["merged"] += 1
             continue
         shape = measure_source_shape(luma, x, y, fwhm, clip_level)
+        if _oversized_fit(fwhm, shape, ref_fwhm):
+            # Rejected right here, before it can claim anything: what it
+            # measured is usually some small real star inside the patch,
+            # whose own detection must not be merged away into this one.
+            stats["oversized"] += 1
+            continue
         if shape is not None:
             # What this object owns, for merging later detections into it:
             # its bright core (>= 90% of the amplitude - a clipped star's
@@ -1883,7 +1911,6 @@ def filter_nonstellar(full_rgb, stars):
         elong_limit = max(elong_limit,
                           NONSTELLAR_ELONGATION_FIELD_MULT * float(np.percentile(compact, 90)))
     stats["elong_limit"] = elong_limit
-    ref_fwhm = float(np.median([s[2] for s in stars]))
     max_unsat_diam = NONSTELLAR_UNSAT_SIZE_MULT * max(ref_fwhm, 2.0)
 
     kept_idx = []
@@ -4284,6 +4311,7 @@ class App:
                     self.worker.log(
                         f"frankSpikes: non-stellar filter kept {len(stars)}/{n_before} - "
                         f"merged {nstats['merged']} duplicate detection(s), rejected "
+                        f"{nstats['oversized']} oversized fit(s) (huge FWHM over nebula), "
                         f"{nstats['extended']} extended (nebula), {nstats['elongated']} "
                         f"elongated (axis ratio > {nstats['elong_limit']:.2f}, galaxies) and "
                         f"{nstats['unsaturated']} big-but-unsaturated (round galaxies/knots)")

@@ -58,6 +58,25 @@ class TestFilterNonstellar(unittest.TestCase):
         self.assertEqual(len(_kept_near(kept, 150, 150, 6.0)), 1)
         self.assertGreaterEqual(stats["merged"], 2)
 
+    def test_oversized_findstar_fit_on_nebula_rejected_star_inside_kept(self):
+        """Siril's findstar can fit a FWHM of hundreds of px over a bright
+        nebula patch (Strega_v3: 300-1000px) - a spike that long is absurd.
+        The small star the measurement finds inside that patch keeps its own
+        detection (the bogus one must not claim/merge it)."""
+        img = _canvas()
+        field = _field(img)
+        _gauss(img, 150, 150, 60.0, 0.3)            # broad nebula glow
+        _gauss(img, 158, 146, 1.4, 0.5)             # a small star on it
+        _gauss(img, 40, 40, 3.0, 2.0)               # a clipped star sets the clip level
+        field.append((40, 40, 8.0, 0.85))
+        dets = [(150, 150, 480.0, 0.3), (158, 146, 3.3, 0.5)]
+        kept, stats = fs.filter_nonstellar(_rgb(img), field + dets)
+        self.assertEqual(stats["oversized"], 1)
+        self.assertFalse(any(s[2] > 100 for s in kept))
+        near = _kept_near(kept, 158, 146, 3.0)
+        self.assertEqual(len(near), 1)
+        self.assertAlmostEqual(near[0][2], 3.3)
+
     def test_elongated_galaxy_rejected_with_all_its_detections(self):
         img = _canvas()
         field = _field(img)
