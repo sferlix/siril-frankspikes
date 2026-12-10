@@ -194,25 +194,31 @@ class TestMagicWandFocalAndSpikes(unittest.TestCase):
         stars = [(float(i), 50.0 + (i % 40), 4.0, 1.0) for i in range(60)]   # all near the top
         self.assertEqual(fs.estimate_field_type(None, stars, (400, 400))[0], "wide")
 
-    def test_spike_values_follow_focal_length_within_the_ranges(self):
+    def test_natural_spike_look_within_the_ranges(self):
+        """The look fitted on real diffraction spikes: short on the smallest
+        spiked stars, long on the brightest, thin, unblurred, no sunburst
+        rays or ring - whatever the focal length."""
         many = _stars(np.linspace(2, 40, 200))
-        g_s, a_s, _s, _ = fs.magic_wand_spikes(35.0, many, 30.0)
-        g_l, a_l, _s, _ = fs.magic_wand_spikes(1500.0, many, 30.0)
-        self.assertEqual((g_s["sharpness"], g_l["sharpness"]), (95.0, 55.0))
-        self.assertEqual((a_s[2]["length"], a_l[2]["length"]), (12.0, 8.0))     # Large tab
-        self.assertEqual((a_s[2]["thickness"], a_l[2]["thickness"]), (0.6, 1.0))
-        for anchors in (a_s, a_l):
-            lg = anchors[2]
-            self.assertTrue(120 <= lg["intensity"] <= 170)
-            self.assertTrue(30 <= lg["rainbow"] <= 50 and 60 <= lg["saturation"] <= 80)
-            self.assertTrue(10 <= lg["soft_flare"] <= 20 and 30 <= lg["flare_reach"] <= 50)
+        for focal in (35.0, 1500.0):
+            g, anchors, _s, _ = fs.magic_wand_spikes(focal, many, 30.0)
+            self.assertEqual(g["sharpness"], 100.0)
+            self.assertTrue(0 <= g["twinkle"] <= 10 and 10 <= g["variation"] <= 20)
+            self.assertEqual([a["length"] for a in anchors], [2.5, 3.0, 4.5])
+            self.assertEqual([a["intensity"] for a in anchors], [35.0, 100.0, 130.0])
+            for a in anchors:
+                self.assertEqual((a["flare_rays"], a["ring_flare"]), (0.0, 0.0))
+                self.assertLessEqual(a["soft_flare"], 10.0)
             self.assertTrue(anchors[0]["diam"] < anchors[1]["diam"] < anchors[2]["diam"])
             for tab, anchor in enumerate(anchors):
                 for k, v in anchor.items():
                     lo, hi = fs.spike_anchor_slider_range(tab, k)
                     self.assertTrue(lo <= v <= hi + 0.05, f"tab {tab} {k}={v}")
-        for g in (g_s, g_l):
-            self.assertTrue(10 <= g["variation"] <= 20 and 10 <= g["twinkle"] <= 20)
+
+    def test_thickness_follows_the_typical_star_size(self):
+        thin = fs.magic_wand_spikes(300.0, _stars(np.linspace(2, 6, 200)), 30.0)[1][2]["thickness"]
+        thick = fs.magic_wand_spikes(300.0, _stars(np.linspace(4, 12, 200)), 30.0)[1][2]["thickness"]
+        self.assertLess(thin, thick)
+        self.assertAlmostEqual(thin, round(0.31 * 4.0, 1))
 
     def test_only_the_standout_stars_get_spikes(self):
         rng = np.random.default_rng(1)
@@ -235,7 +241,7 @@ class TestMagicWandFocalAndSpikes(unittest.TestCase):
 
     def test_small_stars_keep_the_full_colour_saturation(self):
         _g, anchors, _s, info = fs.magic_wand_spikes(300.0, _stars(np.linspace(2, 40, 200)), 30.0)
-        self.assertEqual([a["saturation"] for a in anchors], [70.0, 70.0, 70.0])
+        self.assertEqual([a["saturation"] for a in anchors], [65.0, 65.0, 65.0])
         self.assertNotIn("Small stars saturation", info["clamped"])
 
     def test_a_shared_size_is_not_let_in_as_a_block(self):
@@ -261,14 +267,15 @@ class TestMagicWandFocalAndSpikes(unittest.TestCase):
                 m = simple["min_diam"]
                 self.assertEqual(m, round(m))
                 self.assertLessEqual(np.mean(fw >= m * fs._SIMPLE_NOTICEABLE_MULT),
-                                     fs.MAGIC_WAND_SPIKED_FRACTION)
+                                     fs.MAGIC_WAND_SIMPLE_SPIKED_FRACTION)
                 self.assertGreaterEqual(np.mean(fw >= 2 * m), 0.02)
                 self.assertIsNone(info["simple_note"])
         _g, _a, s_short, _ = fs.magic_wand_spikes(35.0, _stars(f), 30.0)
         _g, _a, s_long, _ = fs.magic_wand_spikes(1500.0, _stars(f), 30.0)
-        self.assertEqual((s_short["length"], s_long["length"]), (12.0, 8.0))
-        self.assertEqual((s_short["thickness"], s_long["thickness"]), (0.6, 1.0))
-        self.assertEqual(s_short["saturation"], 70.0)   # full range, no tab ceiling
+        self.assertEqual((s_short["length"], s_long["length"]), (4.0, 4.0))
+        self.assertEqual(s_short["thickness"], s_long["thickness"])
+        self.assertEqual((s_short["flare_rays"], s_short["ring_flare"]), (0.0, 0.0))
+        self.assertEqual(s_short["saturation"], 65.0)   # full range, no tab ceiling
 
     def test_simple_mode_says_when_sizes_are_too_similar(self):
         _g, _a, simple, info = fs.magic_wand_spikes(300.0, _stars(np.linspace(2, 8, 300)), 30.0)

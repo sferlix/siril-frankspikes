@@ -174,7 +174,7 @@ except ImportError:
     class SirilConnectionError(Exception):
         pass
 
-APP_VERSION = "2.5.1"
+APP_VERSION = "2.6.0"
 PREVIEW_MAX_W = 1600
 HIRES_MARGIN = 0.1    # extra hi-res render around the visible crop, per side (fraction)
 NAV_MAX_W = 210
@@ -992,7 +992,26 @@ def magic_wand_tone(a, rgb):
 
 # Share of detected stars the Magic Wand lets through its size cutoff: the
 # spike effect is for the stars that stand out, not the whole field.
-MAGIC_WAND_SPIKED_FRACTION = 0.12
+MAGIC_WAND_SPIKED_FRACTION = 0.05
+# Simple mode's ramp fades its smallest spiked stars to almost nothing, so
+# it can let more of them in for the same look (it is only the fallback
+# the Wand also fills in - the Wand itself switches to Per size).
+MAGIC_WAND_SIMPLE_SPIKED_FRACTION = 0.12
+# The spike Magic Wand's look (see magic_wand_spikes), fitted to the spike
+# profiles of a real photo with natural diffraction spikes: length and
+# intensity per Per size tab, the rest shared. Real spikes: a few % of the
+# stars, 2.5x (smallest spiked) to 4.5x (brightest) their diameter, thin,
+# no sunburst rays or ring, unblurred.
+WAND_LOOK_SMALL = {"length": 2.5, "intensity": 35.0, "rainbow": 15.0, "soft_flare": 5.0}
+WAND_LOOK_MEDIUM = {"length": 3.0, "intensity": 100.0}
+WAND_LOOK_LARGE = {"length": 4.5, "intensity": 130.0}
+WAND_LOOK_SIMPLE = {"length": 4.0, "intensity": 120.0}   # Simple ramps up to this at 4x the minimum
+WAND_LOOK_COMMON = {"rainbow": 25.0, "saturation": 65.0, "soft_flare": 10.0, "flare_reach": 35.0,
+                    "flare_rays": 0.0, "ring_flare": 0.0, "flare_saturation": 75.0}
+WAND_GLOBALS = {"sharpness": 100.0, "variation": 15.0, "twinkle": 8.0}
+# spike width ~ a third of a typical (median) star's FWHM
+WAND_THICKNESS_PER_FWHM = 0.31
+WAND_THICKNESS_MIN, WAND_THICKNESS_MAX = 0.5, 2.4
 # In Simple mode a star at this multiple of the Minimum diameter gets 10%
 # of the full look (log-diameter smoothstep ramp from 0 at 1x to full at
 # SPIKE_UNIFORM_REF_MULT x, see _interp_anchor_params) - "a noticeable
@@ -1024,30 +1043,37 @@ def _magic_wand_cutoff(fwhm, target):
 def magic_wand_spikes(focal_mm, stars, current_rotation):
     """Spike settings from the (declared or estimated) focal length and the
     image's own stars: (globals, anchors, simple, info) - `anchors` for Per
-    size mode, `simple` for Simple mode (the App writes whichever mode is
-    active). Per size fits this best: its Small tab diameter is the cutoff (stars below it get no spike,
+    size mode (what the App switches to and writes), `simple` the closest
+    Simple-mode equivalent. Per size is the mode that can look natural:
+    its Small tab diameter is the cutoff (stars below it get no spike,
     stars at it already get Small's own look) independently of where the
     full look is reached - in Simple mode one number is both the cutoff
-    and the start of a ramp from zero to full at 4x it, so "only the
-    standout stars" and "clearly visible spikes on them" can't both hold.
-    Focal length sets the look (short -> long): cutoff target 3 -> 10px,
-    Sharpness 95 -> 55, Length 12x -> 8x, Intensity 130 -> 165, Thickness
-    0.6 -> 1.0; Medium and Large get those values, Small (the smallest
-    spiked stars) about half the length/intensity. Each value is clamped
-    to its tab's slider range (see spike_anchor_slider_range)."""
+    and the start of a ramp from zero to full at 4x it, so most spiked
+    stars end up far shorter than intended.
+
+    The look is measured on real diffraction spikes (a reference photo,
+    fitted spike profile by spike profile - see WAND_LOOK_*): thin rays of
+    constant width, about 2.5x the star's diameter on the smallest spiked
+    stars rising to 4.5x on the brightest, no sunburst rays, no ring, only
+    a faint coloured glow and a light diffraction rainbow, nothing blurred;
+    and only the standout stars get one (MAGIC_WAND_SPIKED_FRACTION).
+    Thickness follows this field's typical star size (a real spike is about
+    a third of a faint star's width wide). The focal length only sets the
+    cutoff target (3 -> 10px, short -> long). Each value is clamped to its
+    tab's slider range (see spike_anchor_slider_range)."""
     t = _lerp01(np.log(focal_mm), np.log(MAGIC_WAND_FOCAL_SHORT_MM), np.log(MAGIC_WAND_FOCAL_LONG_MM))
     target = 3.0 + 7.0 * t
     rotation = current_rotation if 0.0 <= current_rotation <= 45.0 else 30.0
-    globals_ = {"sharpness": float(round(95 - 40 * t)), "variation": 15.0,
-                "twinkle": 15.0, "rotation": float(rotation)}
-    look = {"length": round(12.0 - 4.0 * t, 1),
-            "intensity": float(5 * round((130 + 35 * t) / 5)),
-            "thickness": round(0.6 + 0.4 * t, 1),
-            "rainbow": 40.0, "saturation": 70.0,
-            "soft_flare": 15.0, "flare_reach": 40.0}
-    small_look = dict(look, length=round(look["length"] * 0.5, 1),
-                      intensity=float(5 * round(look["intensity"] * 0.5 / 5)),
-                      rainbow=20.0, soft_flare=8.0)
+    globals_ = dict(WAND_GLOBALS, rotation=float(rotation))
+    if stars:
+        median_fwhm = float(np.median([s[2] for s in stars]))
+    else:
+        median_fwhm = 4.0
+    thickness = round(float(np.clip(WAND_THICKNESS_PER_FWHM * median_fwhm,
+                                    WAND_THICKNESS_MIN, WAND_THICKNESS_MAX)), 1)
+    small_look = dict(WAND_LOOK_COMMON, **WAND_LOOK_SMALL, thickness=thickness)
+    medium_look = dict(WAND_LOOK_COMMON, **WAND_LOOK_MEDIUM, thickness=thickness)
+    look = dict(WAND_LOOK_COMMON, **WAND_LOOK_LARGE, thickness=thickness)
 
     if stars:
         fwhm = np.array([s[2] for s in stars], dtype=np.float64)
@@ -1061,7 +1087,7 @@ def magic_wand_spikes(focal_mm, stars, current_rotation):
     diams = (cutoff, (cutoff * large_d) ** 0.5, large_d)
 
     anchors, clamped = [], set()
-    for tab, (d, lk) in enumerate(zip(diams, (small_look, look, look))):
+    for tab, (d, lk) in enumerate(zip(diams, (small_look, medium_look, look))):
         vals = {"diam": d, **lk}
         out = {}
         for k, v in vals.items():
@@ -1081,7 +1107,7 @@ def magic_wand_spikes(focal_mm, stars, current_rotation):
     # starts (0 at it, half strength at 2x, full at SPIKE_UNIFORM_REF_MULT
     # x). Between two limits on this image's own star sizes, the focal
     # length target is used as far as they allow: not so low that more
-    # than MAGIC_WAND_SPIKED_FRACTION of the stars get a noticeable
+    # than MAGIC_WAND_SIMPLE_SPIKED_FRACTION of the stars get a noticeable
     # (>= 10% strength, i.e. >= ~1.31x the minimum) spike, not so high
     # that the biggest 2% of stars miss half strength - visibility wins if
     # the two conflict (a narrow size spread).
@@ -1089,7 +1115,7 @@ def magic_wand_spikes(focal_mm, stars, current_rotation):
     if stars and note is None:
         # whole px (the slider's step): each limit rounded on its own safe
         # side, so rounding can't undo it
-        crowd_floor = math.ceil(float(np.percentile(fwhm, 100 * (1 - MAGIC_WAND_SPIKED_FRACTION)))
+        crowd_floor = math.ceil(float(np.percentile(fwhm, 100 * (1 - MAGIC_WAND_SIMPLE_SPIKED_FRACTION)))
                                 / _SIMPLE_NOTICEABLE_MULT - 1e-9)
         visible_cap = max(1, math.floor(float(np.percentile(fwhm, 98)) / 2.0))
         simple_min = min(max(round(target), crowd_floor), visible_cap)
@@ -1100,7 +1126,7 @@ def magic_wand_spikes(focal_mm, stars, current_rotation):
         simple_note = None
     simple_min = float(np.clip(simple_min, lo_d, hi_d))
     simple = {"min_diam": simple_min}
-    for k, v in look.items():
+    for k, v in dict(WAND_LOOK_COMMON, **WAND_LOOK_SIMPLE, thickness=thickness).items():
         lo, hi = _SPIKE_ANCHOR_PARAM_FULL_RANGE[k]
         simple[k] = round(float(np.clip(v, lo, hi)), 1)
     simple_spiked = (int(np.count_nonzero(fwhm >= simple_min * _SIMPLE_NOTICEABLE_MULT))
@@ -1176,9 +1202,10 @@ def compute_spike_wand(stars, focal_mm, image_shape, current_rotation=30.0, mode
         lines.append(f"- Minimum star diameter (Small tab) {sm['diam']:.1f}px: {info['n_spiked']} of "
                      f"{info['n_stars']} stars get a spike (focal length suggests {info['target']:.0f}px; "
                      f"at most {MAGIC_WAND_SPIKED_FRACTION * 100:.0f}% of the stars)")
-        lines.append(f"- Medium {md['diam']:.1f}px / Large {lg['diam']:.1f}px: Length {lg['length']:.1f}x, "
-                     f"Intensity {lg['intensity']:.0f}, Thickness {lg['thickness']:.1f} "
-                     f"(Small: half length/intensity)")
+        lines.append(f"- Length {sm['length']:.1f}x / {md['length']:.1f}x / {lg['length']:.1f}x, "
+                     f"Intensity {sm['intensity']:.0f} / {md['intensity']:.0f} / {lg['intensity']:.0f} "
+                     f"(Small / Medium {md['diam']:.1f}px / Large {lg['diam']:.1f}px), "
+                     f"Thickness {lg['thickness']:.1f}")
         look = lg
     else:
         lines.append("SPIKES (Simple mode)")
@@ -1193,7 +1220,9 @@ def compute_spike_wand(stars, focal_mm, image_shape, current_rotation=30.0, mode
                      f"Thickness {simple['thickness']:.1f}")
         look = simple
     lines.append(f"- Rainbow {look['rainbow']:.0f}, Color saturation {look['saturation']:.0f}, "
-                 f"Soft flare {look['soft_flare']:.0f}, Flare reach {look['flare_reach']:.0f}%")
+                 f"Soft flare {look['soft_flare']:.0f}, Flare reach {look['flare_reach']:.0f}%, "
+                 f"Flare rays {look['flare_rays']:.0f}, Ring flare {look['ring_flare']:.0f} "
+                 f"(the look of real diffraction spikes)")
     lines.append(f"- Sharpness {spike_globals['sharpness']:.0f}, Variation {spike_globals['variation']:.0f}, "
                  f"Twinkle {spike_globals['twinkle']:.0f}, Rotation {spike_globals['rotation']:.0f}")
     if info["clamped"] and mode == "per_size":
@@ -4608,9 +4637,9 @@ class App:
     def _apply_spike_wand(self):
         """Sets ONLY the spike sliders from this image's focal length and
         detected stars (see compute_spike_wand) and returns the report -
-        in whichever mode is active (Simple's single slider set, or the
-        Per size tabs), never switching it. Leaves the ray count, the
-        flare rays/ring/symmetry settings and per-star edits as they are.
+        the Per size tabs (switching to Per size mode if needed) and
+        Simple's slider set alike. Leaves the ray count, flare symmetry,
+        rainbow spacing and per-star edits as they are.
         Run on the button and automatically once an image has loaded."""
         try:
             focal_length = self.worker.get_focal_length()
@@ -4619,19 +4648,24 @@ class App:
             focal_length = None
         focal_source = getattr(self.worker, "get_focal_source", lambda: None)()
         shape = self._pristine_full.shape if self._pristine_full is not None else self.full_shape
-        mode = self.spike_mode.get()
+        switched = self.spike_mode.get() != "per_size"
         sw = compute_spike_wand(self._stars, focal_length, shape,
-                                current_rotation=self.spike_rotation.get(), mode=mode,
+                                current_rotation=self.spike_rotation.get(), mode="per_size",
                                 focal_source=focal_source)
-        if mode == "per_size":
-            for av, values in zip(self.spike_anchors, sw["spike_anchors"]):
-                for key, value in values.items():
-                    av[key].set(value)
-        else:
-            self.spike_uniform_min_diam.set(sw["spike_simple"]["min_diam"])
-            for key, value in sw["spike_simple"].items():
-                if key != "min_diam":
-                    self.spike_uniform[key].set(value)
+        # Per size is the mode that can give the natural look (see
+        # magic_wand_spikes); Simple gets its closest equivalent too, so
+        # switching back by hand doesn't land on stale values.
+        for av, values in zip(self.spike_anchors, sw["spike_anchors"]):
+            for key, value in values.items():
+                av[key].set(value)
+        self.spike_uniform_min_diam.set(sw["spike_simple"]["min_diam"])
+        for key, value in sw["spike_simple"].items():
+            if key != "min_diam":
+                self.spike_uniform[key].set(value)
+        if switched:
+            self.spike_mode.set("per_size")
+            self._last_spike_mode = "per_size"
+            self._update_spike_mode_ui()
         g = sw["spike_globals"]
         self.spike_sharpness.set(g["sharpness"])
         self.spike_variation.set(g["variation"])
@@ -4639,8 +4673,12 @@ class App:
         self.spike_rotation.set(g["rotation"])
         self._update_all_labels()
         self._on_spike_slider()
-        self.worker.log("frankSpikes Magic Wand (spikes):\n" + sw["report"])
-        return sw["report"]
+        report = sw["report"]
+        if switched:
+            report += ("\n- Switched to Per size mode: only it can give the smallest spiked "
+                       "stars short spikes and the brightest long ones")
+        self.worker.log("frankSpikes Magic Wand (spikes):\n" + report)
+        return report
 
     def _on_spike_magic_wand(self):
         """Spike Magic Wand button (spike panel)."""
