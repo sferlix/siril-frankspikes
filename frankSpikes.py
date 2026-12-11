@@ -146,6 +146,7 @@ HOW TO USE IT
 import os
 import sys
 import math
+import functools
 import threading
 import queue
 import traceback
@@ -173,8 +174,9 @@ except ImportError:
     class SirilConnectionError(Exception):
         pass
 
-APP_VERSION = "2.4.1"
+APP_VERSION = "2.6.1"
 PREVIEW_MAX_W = 1600
+HIRES_MARGIN = 0.1    # extra hi-res render around the visible crop, per side (fraction)
 NAV_MAX_W = 210
 NAV_MAX_H = 160
 FACEBOOK_URL = "https://www.facebook.com/francesco.sferlazza"
@@ -849,17 +851,22 @@ def _field_type_for_focal(focal_mm):
     return "long"
 
 
-def estimate_field_type(focal_mm, stars, image_shape):
+def estimate_field_type(focal_mm, stars, image_shape, focal_source=None):
     """(field_type, focal_mm, source, reasons): the declared focal length
     (FITS FOCALLEN) when there is one, otherwise a rough guess from the
     detected stars - how big they are (median FWHM in px) and how densely
     they fill the frame, plus whether the bottom of the frame is nearly
     starless (a landscape foreground). A pixel-based guess can't know the
     real plate scale or seeing, so it's reported as an estimate of the
-    field TYPE, with its representative focal length, not a measurement."""
+    field TYPE, with its representative focal length, not a measurement.
+    focal_source: where a known focal_mm came from (see find_focal_length)
+    - None/"declared" for the image's own FOCALLEN."""
     if focal_mm and focal_mm > 0:
         ftype = _field_type_for_focal(float(focal_mm))
-        return ftype, float(focal_mm), "declared", [f"FOCALLEN = {focal_mm:.0f}mm in the file header"]
+        if focal_source in (None, "declared"):
+            return ftype, float(focal_mm), "declared", [f"FOCALLEN = {focal_mm:.0f}mm in the file header"]
+        return ftype, float(focal_mm), focal_source, [
+            f"{focal_mm:.0f}mm, not in this image's header - recovered {focal_source}"]
     h, w = image_shape[:2]
     reasons = []
     if not stars:
@@ -985,7 +992,26 @@ def magic_wand_tone(a, rgb):
 
 # Share of detected stars the Magic Wand lets through its size cutoff: the
 # spike effect is for the stars that stand out, not the whole field.
-MAGIC_WAND_SPIKED_FRACTION = 0.12
+MAGIC_WAND_SPIKED_FRACTION = 0.05
+# Simple mode's ramp fades its smallest spiked stars to almost nothing, so
+# it can let more of them in for the same look (it is only the fallback
+# the Wand also fills in - the Wand itself switches to Per size).
+MAGIC_WAND_SIMPLE_SPIKED_FRACTION = 0.12
+# The spike Magic Wand's look (see magic_wand_spikes), fitted to the spike
+# profiles of a real photo with natural diffraction spikes: length and
+# intensity per Per size tab, the rest shared. Real spikes: a few % of the
+# stars, 2.5x (smallest spiked) to 4.5x (brightest) their diameter, thin,
+# no sunburst rays or ring, unblurred.
+WAND_LOOK_SMALL = {"length": 2.5, "intensity": 35.0, "rainbow": 15.0, "soft_flare": 5.0}
+WAND_LOOK_MEDIUM = {"length": 3.0, "intensity": 100.0}
+WAND_LOOK_LARGE = {"length": 4.5, "intensity": 130.0}
+WAND_LOOK_SIMPLE = {"length": 4.0, "intensity": 120.0}   # Simple ramps up to this at 4x the minimum
+WAND_LOOK_COMMON = {"rainbow": 25.0, "saturation": 65.0, "soft_flare": 10.0, "flare_reach": 35.0,
+                    "flare_rays": 0.0, "ring_flare": 0.0, "flare_saturation": 75.0}
+WAND_GLOBALS = {"sharpness": 100.0, "variation": 15.0, "twinkle": 8.0}
+# spike width ~ a third of a typical (median) star's FWHM
+WAND_THICKNESS_PER_FWHM = 0.31
+WAND_THICKNESS_MIN, WAND_THICKNESS_MAX = 0.5, 2.4
 # In Simple mode a star at this multiple of the Minimum diameter gets 10%
 # of the full look (log-diameter smoothstep ramp from 0 at 1x to full at
 # SPIKE_UNIFORM_REF_MULT x, see _interp_anchor_params) - "a noticeable
@@ -1017,30 +1043,37 @@ def _magic_wand_cutoff(fwhm, target):
 def magic_wand_spikes(focal_mm, stars, current_rotation):
     """Spike settings from the (declared or estimated) focal length and the
     image's own stars: (globals, anchors, simple, info) - `anchors` for Per
-    size mode, `simple` for Simple mode (the App writes whichever mode is
-    active). Per size fits this best: its Small tab diameter is the cutoff (stars below it get no spike,
+    size mode (what the App switches to and writes), `simple` the closest
+    Simple-mode equivalent. Per size is the mode that can look natural:
+    its Small tab diameter is the cutoff (stars below it get no spike,
     stars at it already get Small's own look) independently of where the
     full look is reached - in Simple mode one number is both the cutoff
-    and the start of a ramp from zero to full at 4x it, so "only the
-    standout stars" and "clearly visible spikes on them" can't both hold.
-    Focal length sets the look (short -> long): cutoff target 3 -> 10px,
-    Sharpness 95 -> 55, Length 12x -> 8x, Intensity 130 -> 165, Thickness
-    0.6 -> 1.0; Medium and Large get those values, Small (the smallest
-    spiked stars) about half the length/intensity. Each value is clamped
-    to its tab's slider range (see spike_anchor_slider_range)."""
+    and the start of a ramp from zero to full at 4x it, so most spiked
+    stars end up far shorter than intended.
+
+    The look is measured on real diffraction spikes (a reference photo,
+    fitted spike profile by spike profile - see WAND_LOOK_*): thin rays of
+    constant width, about 2.5x the star's diameter on the smallest spiked
+    stars rising to 4.5x on the brightest, no sunburst rays, no ring, only
+    a faint coloured glow and a light diffraction rainbow, nothing blurred;
+    and only the standout stars get one (MAGIC_WAND_SPIKED_FRACTION).
+    Thickness follows this field's typical star size (a real spike is about
+    a third of a faint star's width wide). The focal length only sets the
+    cutoff target (3 -> 10px, short -> long). Each value is clamped to its
+    tab's slider range (see spike_anchor_slider_range)."""
     t = _lerp01(np.log(focal_mm), np.log(MAGIC_WAND_FOCAL_SHORT_MM), np.log(MAGIC_WAND_FOCAL_LONG_MM))
     target = 3.0 + 7.0 * t
     rotation = current_rotation if 0.0 <= current_rotation <= 45.0 else 30.0
-    globals_ = {"sharpness": float(round(95 - 40 * t)), "variation": 15.0,
-                "twinkle": 15.0, "rotation": float(rotation)}
-    look = {"length": round(12.0 - 4.0 * t, 1),
-            "intensity": float(5 * round((130 + 35 * t) / 5)),
-            "thickness": round(0.6 + 0.4 * t, 1),
-            "rainbow": 40.0, "saturation": 70.0,
-            "soft_flare": 15.0, "flare_reach": 40.0}
-    small_look = dict(look, length=round(look["length"] * 0.5, 1),
-                      intensity=float(5 * round(look["intensity"] * 0.5 / 5)),
-                      rainbow=20.0, soft_flare=8.0)
+    globals_ = dict(WAND_GLOBALS, rotation=float(rotation))
+    if stars:
+        median_fwhm = float(np.median([s[2] for s in stars]))
+    else:
+        median_fwhm = 4.0
+    thickness = round(float(np.clip(WAND_THICKNESS_PER_FWHM * median_fwhm,
+                                    WAND_THICKNESS_MIN, WAND_THICKNESS_MAX)), 1)
+    small_look = dict(WAND_LOOK_COMMON, **WAND_LOOK_SMALL, thickness=thickness)
+    medium_look = dict(WAND_LOOK_COMMON, **WAND_LOOK_MEDIUM, thickness=thickness)
+    look = dict(WAND_LOOK_COMMON, **WAND_LOOK_LARGE, thickness=thickness)
 
     if stars:
         fwhm = np.array([s[2] for s in stars], dtype=np.float64)
@@ -1054,7 +1087,7 @@ def magic_wand_spikes(focal_mm, stars, current_rotation):
     diams = (cutoff, (cutoff * large_d) ** 0.5, large_d)
 
     anchors, clamped = [], set()
-    for tab, (d, lk) in enumerate(zip(diams, (small_look, look, look))):
+    for tab, (d, lk) in enumerate(zip(diams, (small_look, medium_look, look))):
         vals = {"diam": d, **lk}
         out = {}
         for k, v in vals.items():
@@ -1074,7 +1107,7 @@ def magic_wand_spikes(focal_mm, stars, current_rotation):
     # starts (0 at it, half strength at 2x, full at SPIKE_UNIFORM_REF_MULT
     # x). Between two limits on this image's own star sizes, the focal
     # length target is used as far as they allow: not so low that more
-    # than MAGIC_WAND_SPIKED_FRACTION of the stars get a noticeable
+    # than MAGIC_WAND_SIMPLE_SPIKED_FRACTION of the stars get a noticeable
     # (>= 10% strength, i.e. >= ~1.31x the minimum) spike, not so high
     # that the biggest 2% of stars miss half strength - visibility wins if
     # the two conflict (a narrow size spread).
@@ -1082,7 +1115,7 @@ def magic_wand_spikes(focal_mm, stars, current_rotation):
     if stars and note is None:
         # whole px (the slider's step): each limit rounded on its own safe
         # side, so rounding can't undo it
-        crowd_floor = math.ceil(float(np.percentile(fwhm, 100 * (1 - MAGIC_WAND_SPIKED_FRACTION)))
+        crowd_floor = math.ceil(float(np.percentile(fwhm, 100 * (1 - MAGIC_WAND_SIMPLE_SPIKED_FRACTION)))
                                 / _SIMPLE_NOTICEABLE_MULT - 1e-9)
         visible_cap = max(1, math.floor(float(np.percentile(fwhm, 98)) / 2.0))
         simple_min = min(max(round(target), crowd_floor), visible_cap)
@@ -1093,7 +1126,7 @@ def magic_wand_spikes(focal_mm, stars, current_rotation):
         simple_note = None
     simple_min = float(np.clip(simple_min, lo_d, hi_d))
     simple = {"min_diam": simple_min}
-    for k, v in look.items():
+    for k, v in dict(WAND_LOOK_COMMON, **WAND_LOOK_SIMPLE, thickness=thickness).items():
         lo, hi = _SPIKE_ANCHOR_PARAM_FULL_RANGE[k]
         simple[k] = round(float(np.clip(v, lo, hi)), 1)
     simple_spiked = (int(np.count_nonzero(fwhm >= simple_min * _SIMPLE_NOTICEABLE_MULT))
@@ -1138,19 +1171,25 @@ def compute_tone_wand(full_rgb):
     return {"tone": tone, "analysis": a, "report": "\n".join(lines)}
 
 
-def compute_spike_wand(stars, focal_mm, image_shape, current_rotation=30.0, mode="uniform"):
+def compute_spike_wand(stars, focal_mm, image_shape, current_rotation=30.0, mode="uniform",
+                       focal_source=None):
     """What the spike Magic Wand sets (see estimate_field_type and
     magic_wand_spikes), plus a human-readable report. stars: the detected
     (x, y, fwhm, ...) list in display px; focal_mm: FITS FOCALLEN or None;
     image_shape: (h, w, ...) of the image; mode: the spike mode the
     result will be written to ("uniform" = Simple, or "per_size"), which
-    only changes what the report describes."""
-    ftype, f_mm, source, reasons = estimate_field_type(focal_mm, stars, image_shape)
+    only changes what the report describes. focal_source: where focal_mm
+    came from (see find_focal_length), for the report."""
+    ftype, f_mm, source, reasons = estimate_field_type(focal_mm, stars, image_shape, focal_source)
     spike_globals, anchors, simple, info = magic_wand_spikes(f_mm, stars, current_rotation)
 
     lines = ["FOCAL LENGTH"]
-    head = (f"{f_mm:.0f}mm (declared)" if source == "declared"
-            else f"estimated: {_FIELD_TYPE_LABEL[ftype]}, ~{f_mm:.0f}mm")
+    if source == "declared":
+        head = f"{f_mm:.0f}mm (declared)"
+    elif source == "estimated":
+        head = f"estimated: {_FIELD_TYPE_LABEL[ftype]}, ~{f_mm:.0f}mm"
+    else:
+        head = f"{f_mm:.0f}mm (recovered)"
     lines.append(f"- {head}")
     for reason in reasons:
         lines.append(f"  {reason}")
@@ -1163,9 +1202,10 @@ def compute_spike_wand(stars, focal_mm, image_shape, current_rotation=30.0, mode
         lines.append(f"- Minimum star diameter (Small tab) {sm['diam']:.1f}px: {info['n_spiked']} of "
                      f"{info['n_stars']} stars get a spike (focal length suggests {info['target']:.0f}px; "
                      f"at most {MAGIC_WAND_SPIKED_FRACTION * 100:.0f}% of the stars)")
-        lines.append(f"- Medium {md['diam']:.1f}px / Large {lg['diam']:.1f}px: Length {lg['length']:.1f}x, "
-                     f"Intensity {lg['intensity']:.0f}, Thickness {lg['thickness']:.1f} "
-                     f"(Small: half length/intensity)")
+        lines.append(f"- Length {sm['length']:.1f}x / {md['length']:.1f}x / {lg['length']:.1f}x, "
+                     f"Intensity {sm['intensity']:.0f} / {md['intensity']:.0f} / {lg['intensity']:.0f} "
+                     f"(Small / Medium {md['diam']:.1f}px / Large {lg['diam']:.1f}px), "
+                     f"Thickness {lg['thickness']:.1f}")
         look = lg
     else:
         lines.append("SPIKES (Simple mode)")
@@ -1180,7 +1220,9 @@ def compute_spike_wand(stars, focal_mm, image_shape, current_rotation=30.0, mode
                      f"Thickness {simple['thickness']:.1f}")
         look = simple
     lines.append(f"- Rainbow {look['rainbow']:.0f}, Color saturation {look['saturation']:.0f}, "
-                 f"Soft flare {look['soft_flare']:.0f}, Flare reach {look['flare_reach']:.0f}%")
+                 f"Soft flare {look['soft_flare']:.0f}, Flare reach {look['flare_reach']:.0f}%, "
+                 f"Flare rays {look['flare_rays']:.0f}, Ring flare {look['ring_flare']:.0f} "
+                 f"(the look of real diffraction spikes)")
     lines.append(f"- Sharpness {spike_globals['sharpness']:.0f}, Variation {spike_globals['variation']:.0f}, "
                  f"Twinkle {spike_globals['twinkle']:.0f}, Rotation {spike_globals['rotation']:.0f}")
     if info["clamped"] and mode == "per_size":
@@ -1447,6 +1489,128 @@ def sample_star_color(full_rgb, x, y, fwhm):
     return (float(col[0] / m), float(col[1] / m), float(col[2] / m))
 
 
+SOFT_STAR_MAX_ELONG = 1.3
+SOFT_STAR_MIN_RIM_RATIO = 0.3
+SOFT_STAR_MAX_EDGE = 1.66   # same as NONSTELLAR_BRIGHT_STAR_MAX_EDGE
+
+
+def detect_soft_bright_stars(full_rgb, existing_stars, min_contrast=0.2, min_size_mult=2.0,
+                            min_sep=12, max_candidates=1500, downsample_factor=3):
+    """Second supplement, for big, soft, unclipped stars that both main
+    detectors miss: a bright star after stretching/star reduction can be a
+    smooth disc several times a typical star's width (Strega_v7b: FWHM
+    ~9px against a 3.4px median, on nebula), too wide for DAOStarFinder's
+    kernel (it fails the sharpness test) and for findstar's fitting box,
+    and not clipped, so detect_saturated_stars skips it too.
+
+    Candidates are local maxima standing at least `min_contrast` above a
+    star-free background (a morphological opening of a 1/downsample_factor
+    copy), not within min_sep px of a star already found; only those whose
+    measured FWHM is at least min_size_mult x the median of
+    existing_stars are added - smaller ones would get no spike anyway, and
+    are the main detectors' job. Whether each is really a star (not a
+    nebula knot) is left to filter_nonstellar, like every detection.
+    Same conventions and return form as detect_saturated_stars."""
+    if not existing_stars:
+        return []
+    h, w = full_rgb.shape[:2]
+    luma = 0.299 * full_rgb[..., 0] + 0.587 * full_rgb[..., 1] + 0.114 * full_rgb[..., 2]
+    ref_fwhm = float(np.median([s[2] for s in existing_stars]))
+    min_fwhm = min_size_mult * max(ref_fwhm, 1.5)
+
+    ds = max(1, int(downsample_factor))
+    img8 = Image.fromarray((np.clip(luma, 0, 1) * 255).astype(np.uint8)) \
+        .resize((max(1, w // ds), max(1, h // ds)), Image.BOX)
+    small = np.asarray(img8).astype(np.int16)
+    # Star-free background: an opening wide enough to remove a star up to
+    # ~45px across at full res - scipy's (separable, fast) when available,
+    # else PIL's rank filters on a further 2x reduced copy (they cost k^2
+    # per pixel: a 15px kernel at this size alone took ~3.5s).
+    k = 15
+    if _ndimage is not None:
+        opened = _ndimage.grey_opening(small, size=(k, k))
+    else:
+        sw, sh = img8.size
+        coarse = img8.resize((max(1, sw // 2), max(1, sh // 2)), Image.BOX)
+        kc = k // 2 | 1
+        coarse = coarse.filter(ImageFilter.MinFilter(kc)).filter(ImageFilter.MaxFilter(kc))
+        opened = np.asarray(coarse.resize((sw, sh), Image.BILINEAR)).astype(np.int16)
+    maxed = np.asarray(img8.filter(ImageFilter.MaxFilter(5))).astype(np.int16)
+    contrast_map = small - opened
+    mask = (small == maxed) & (contrast_map >= int(round(min_contrast * 255)))
+    ys_s, xs_s = np.nonzero(mask)
+    if ys_s.size == 0:
+        return []
+    # Cheap width pre-check before any per-candidate measuring (most local
+    # maxima on a nebula are narrow texture): a star at least min_fwhm wide
+    # is still above ~half its contrast at min_fwhm/2 from its peak.
+    d = max(1, int(round(min_fwhm / 2.0 / ds)))
+    sh_, sw_ = small.shape
+    rim = np.zeros(ys_s.shape, dtype=np.float64)
+    for dy, dx in ((d, 0), (-d, 0), (0, d), (0, -d)):
+        rim += contrast_map[np.clip(ys_s + dy, 0, sh_ - 1), np.clip(xs_s + dx, 0, sw_ - 1)]
+    rim /= 4.0
+    contrast = contrast_map[ys_s, xs_s]
+    wide = rim >= 0.4 * contrast
+    ys_s, xs_s, contrast = ys_s[wide], xs_s[wide], contrast[wide]
+    if ys_s.size == 0:
+        return []
+    order = np.argsort(-contrast)
+
+    cell = float(max(1, min_sep))
+    min_sep2 = min_sep * min_sep
+    grid = {}
+    for st in existing_stars:
+        grid.setdefault((int(st[0] // cell), int(st[1] // cell)), []).append((st[0], st[1]))
+
+    def _near(px, py):
+        gx, gy = int(px // cell), int(py // cell)
+        for ddx in (-1, 0, 1):
+            for ddy in (-1, 0, 1):
+                for (qx, qy) in grid.get((gx + ddx, gy + ddy), ()):
+                    if (qx - px) ** 2 + (qy - py) ** 2 < min_sep2:
+                        return True
+        return False
+
+    out = []
+    r = ds + 1
+    for idx in order:
+        fy, fx = int(ys_s[idx] * ds + ds // 2), int(xs_s[idx] * ds + ds // 2)
+        y0, y1 = max(0, fy - r), min(h, fy + r + 1)
+        x0, x1 = max(0, fx - r), min(w, fx + r + 1)
+        patch = luma[y0:y1, x0:x1]
+        if patch.size == 0:
+            continue
+        py, px = np.unravel_index(np.argmax(patch), patch.shape)
+        x, y, peak = x0 + px, y0 + py, float(patch[py, px])
+        if _near(x, y):
+            continue
+        grid.setdefault((int(x // cell), int(y // cell)), []).append((x, y))
+        fwhm, amplitude = _measure_bright_star_profile(luma, x, y, peak)
+        if fwhm < min_fwhm:
+            continue
+        # Cheap roundness check first (a nebula clump is lopsided): the
+        # level half a FWHM out, in 8 directions, must be about the same.
+        ang = np.arange(8) * (np.pi / 4.0)
+        px8 = np.clip(np.round(x + 0.5 * fwhm * np.cos(ang)).astype(int), 0, w - 1)
+        py8 = np.clip(np.round(y + 0.5 * fwhm * np.sin(ang)).astype(int), 0, h - 1)
+        rim8 = luma[py8, px8] - (peak - amplitude)
+        if rim8.min() < SOFT_STAR_MIN_RIM_RATIO * rim8.max():
+            continue
+        # Being only a supplement, it takes nothing that doesn't plainly look
+        # like a star: a nebula clump also stands above the opened
+        # background, but it is irregular (elongated or pinched) and has no
+        # star's short steep edge (measure_source_shape's edge ratio).
+        shape = measure_source_shape(luma, x, y, fwhm)
+        if (shape is None or shape["extended"] or shape["n_peaks"] >= 2
+                or shape["elong"] > SOFT_STAR_MAX_ELONG or not _star_edge(shape)):
+            continue
+        out.append((float(x), float(y), fwhm, amplitude))
+        if len(out) >= max_candidates:
+            break
+    return out
+
+
 def _local_plateau_size(luma, x, y, peak, r=3, tol=0.995):
     """How many pixels within radius `r` of (x,y) sit within `tol` of
     `peak` - near 1 for a normal smooth PSF core (a several-pixel-sigma
@@ -1573,16 +1737,31 @@ def detect_saturated_stars(full_rgb, existing_stars, bright_floor=0.90,
     ex_y = np.array([s[1] for s in existing_stars], dtype=np.float64)
     min_sep2 = min_sep * min_sep
 
+    # Spatial hash (cell = min_sep) for both proximity checks - a linear
+    # scan against every existing/accepted star per candidate was O(n^2)
+    # and took a noticeable part of Reload on a rich field.
+    cell = float(max(1, min_sep))
+    grid = {}
+    for ex, ey in zip(ex_x, ex_y):
+        grid.setdefault((int(ex // cell), int(ey // cell)), []).append((ex, ey))
+
+    def _near(px, py):
+        gx, gy = int(px // cell), int(py // cell)
+        for ddx in (-1, 0, 1):
+            for ddy in (-1, 0, 1):
+                for (qx, qy) in grid.get((gx + ddx, gy + ddy), ()):
+                    if (qx - px) ** 2 + (qy - py) ** 2 < min_sep2:
+                        return True
+        return False
+
     accepted = []  # (y, x, peak)
     for y, x, peak in zip(ys, xs, peaks):
-        if ex_x.size and float(np.min((ex_x - x) ** 2 + (ex_y - y) ** 2)) < min_sep2:
-            continue
-        too_close = any((ay - y) ** 2 + (ax - x) ** 2 < min_sep2 for ay, ax, _ in accepted)
-        if too_close:
+        if _near(x, y):
             continue
         if _local_plateau_size(luma, x, y, peak) < plateau_min:
             continue
         accepted.append((y, x, peak))
+        grid.setdefault((int(x // cell), int(y // cell)), []).append((x, y))
         if len(accepted) >= max_candidates:
             break
 
@@ -1592,6 +1771,378 @@ def detect_saturated_stars(full_rgb, existing_stars, bright_floor=0.90,
         if fwhm > 0:
             out.append((float(x), float(y), fwhm, amplitude))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Non-stellar rejection. Neither detector knows what a star looks like beyond
+# "a bright local peak": on a strongly stretched nebula field small galaxies,
+# bright nebula knots and the brightest edge of a nebula all pass - most often
+# through detect_saturated_stars (a stretched galaxy core or nebula crest is a
+# flat bright plateau just like a clipped star), but findstar can return them
+# too. Each one then gets spikes, and since spike length scales with the
+# reported fwhm and these blobs measure 15-40px, they get the LONGEST spikes in
+# the frame, several sets per blob (one per detection on the plateau) - the
+# long lines across a nebula seen on a real Witch Head field. Confirmed on that
+# frame: a galaxy collected up to 9 detections, the nebula head 1.
+#
+# So every candidate is measured on its own pixels: the connected region above
+# half its local amplitude (the "half-max blob"). One detection is kept per
+# blob (duplicates merged), and a blob is rejected when it is
+#   - extended: still touching the window edge at NONSTELLAR_MAX_WINDOW px
+#     (nebula structure, not a point source),
+#   - elongated: axis ratio above max(NONSTELLAR_MAX_ELONGATION,
+#     NONSTELLAR_ELONGATION_FIELD_MULT x this field's own p90) - relative to the
+#     field so tilt/coma/slight trailing doesn't cost every star its spike,
+#   - big but not clipped: only a saturated star can look big - an unsaturated
+#     point source keeps roughly the PSF's size whatever its brightness, so an
+#     unclipped blob many times the field's typical star size is extended
+#     (that's what tells a round, face-on galaxy from a bloated bright star).
+# ---------------------------------------------------------------------------
+NONSTELLAR_MAX_ELONGATION = 1.6
+NONSTELLAR_ELONGATION_FIELD_MULT = 1.3
+NONSTELLAR_MAX_WINDOW = 120
+NONSTELLAR_UNSAT_SIZE_MULT = 4.0
+NONSTELLAR_SATURATION_FRAC = 0.995
+NONSTELLAR_DOUBLE_MAX_ELONG = 3.0
+NONSTELLAR_DOUBLE_WAIST_HALF = 0.8
+NONSTELLAR_DOUBLE_WAIST_CORE = 0.55
+# Siril's findstar sometimes fits a huge, faint Gaussian over a patch of
+# bright nebula (FWHM of 300-1000px on Strega_v3, where real stars measure
+# <= 1.7x their reported FWHM): a reported FWHM this many times bigger than
+# the blob actually measured there is not a star - it would get a spike
+# hundreds of pixels long.
+NONSTELLAR_OVERSIZE_RATIO = 4.0
+# A big, bright, unclipped blob can still be a star: a bright star after
+# stretching/star reduction is often a soft round disc peaking just under
+# white (Strega_v7b: 23-32px, peak 0.92-0.98, axis ratio <= 1.17, edge
+# ratio 1.53-1.62). Round galaxies and nebula knots there were elongated
+# (>= 1.26) and/or had a long tail (edge ratio >= 1.70).
+NONSTELLAR_BRIGHT_STAR_PEAK = 0.90        # of the image's clip level
+NONSTELLAR_BRIGHT_STAR_MAX_ELONG = 1.2
+NONSTELLAR_BRIGHT_STAR_MAX_EDGE = 1.66
+NONSTELLAR_STAR_MAX_EDGE25 = 1.40   # fallback at 25% (stars ~1.28-1.31)
+NONSTELLAR_OVERSIZE_MIN_FWHM = 12.0
+
+
+try:
+    from scipy import ndimage as _ndimage
+except Exception:          # optional - a plain numpy flood fill below otherwise
+    _ndimage = None
+_STRUCT4 = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool)
+_STRUCT8 = np.ones((3, 3), dtype=bool)
+
+
+def _grow_region(seed, mask, diagonal=False):
+    """Connected (4-neighbour, or 8 with diagonal=True) part of `mask`
+    containing `seed` - scipy's labelling when available (several times
+    faster on a big blob), else a plain numpy flood fill. Only ever run on
+    small patches."""
+    if _ndimage is not None:
+        labels, _n = _ndimage.label(mask, structure=_STRUCT8 if diagonal else _STRUCT4)
+        hit = np.unique(labels[seed & mask])
+        hit = hit[hit > 0]
+        return np.isin(labels, hit) if hit.size else np.zeros_like(mask)
+    comp = seed & mask
+    n = int(comp.sum())
+    while True:
+        g = comp.copy()
+        g[1:, :] |= comp[:-1, :]
+        g[:-1, :] |= comp[1:, :]
+        g[:, 1:] |= comp[:, :-1]
+        g[:, :-1] |= comp[:, 1:]
+        if diagonal:
+            g[1:, 1:] |= comp[:-1, :-1]
+            g[1:, :-1] |= comp[:-1, 1:]
+            g[:-1, 1:] |= comp[1:, :-1]
+            g[:-1, :-1] |= comp[1:, 1:]
+        g &= mask
+        m = int(g.sum())
+        if m == n:
+            return g
+        comp, n = g, m
+
+
+def _moments_shape(wts, xx, yy):
+    """(cx, cy, axis_ratio) from flux weights `wts` over coordinates xx/yy,
+    or None when there's no positive weight."""
+    s = float(wts.sum())
+    if s <= 0:
+        return None
+    cx = float((wts * xx).sum() / s)
+    cy = float((wts * yy).sum() / s)
+    cxx = float((wts * (xx - cx) ** 2).sum() / s)
+    cyy = float((wts * (yy - cy) ** 2).sum() / s)
+    cxy = float((wts * (xx - cx) * (yy - cy)).sum() / s)
+    tr, det = cxx + cyy, cxx * cyy - cxy * cxy
+    d = math.sqrt(max(tr * tr / 4.0 - det, 0.0))
+    l1, l2 = tr / 2.0 + d, max(tr / 2.0 - d, 1e-9)
+    return cx, cy, (math.sqrt(l1 / l2) if l1 > 0 else 1.0)
+
+
+def _waist_ratio(mask, xx, yy, cx, cy, ux, uy):
+    """How much `mask` pinches in along the long axis (ux, uy) through
+    (cx, cy): the smallest ratio between its extent ACROSS the axis at some
+    point and the narrower of the widest parts on either side of it (1.0 =
+    no pinch, 0.0 = a gap - two separate pieces). Two overlapping discs (a
+    double star whose glows merge) pinch in between their cores; an
+    ellipse (a galaxy, even a ring-shaped clipped core) is widest in the
+    middle. Extent rather than pixel count, so a ring reads as full width."""
+    if int(mask.sum()) < 6:
+        return 1.0
+    rel_x, rel_y = xx[mask] - cx, yy[mask] - cy
+    along = np.round(rel_x * ux + rel_y * uy).astype(int)
+    across = -rel_x * uy + rel_y * ux
+    lo = int(along.min())
+    n = int(along.max()) - lo + 1
+    if n < 5:
+        return 1.0
+    hi_ = np.full(n, -np.inf)
+    lo_ = np.full(n, np.inf)
+    np.maximum.at(hi_, along - lo, across)
+    np.minimum.at(lo_, along - lo, across)
+    width = np.where(np.isfinite(hi_), hi_ - lo_ + 1.0, 0.0)
+    best = 1.0
+    for i in range(1, n - 1):
+        side = min(float(width[:i].max()), float(width[i + 1:].max()))
+        if side > 0:
+            best = min(best, float(width[i]) / side)
+    return best
+
+
+def measure_source_shape(luma, x, y, fwhm, clip_level=1.0, max_window=NONSTELLAR_MAX_WINDOW):
+    """Shape of the half-max blob around (x, y) in `luma` (2D float): a dict
+    with "extended" (still touching the window edge at max_window), "elong"
+    (axis ratio from the flux-weighted second moments), "diam" (equivalent
+    diameter of the blob, px), "saturated" (core reaches clip_level),
+    "cx"/"cy" (flux-weighted centroid), "n_peaks" (2 when the blob looks
+    like a close double/multiple star, else 1), "core_compact" (the part above 90% of the
+    amplitude is a small round spot clear of the window edge - a star
+    sitting on bright nebula, as opposed to a nebula crest), and
+    "core_diam" (its equivalent diameter, px), and
+    "mask"/"core_mask"/"x0"/"y0" (the blob and that core as boolean patches
+    and their origin in luma); None if there's no signal above the local
+    background. The local background is taken once, from a ring at ~3x
+    fwhm - the window then doubles while the blob touches its edge."""
+    h, w = luma.shape
+    r = float(np.clip(3.0 * fwhm, 8.0, 60.0))
+    bg = None
+    while True:
+        ri = int(round(r))
+        xi, yi = int(round(x)), int(round(y))
+        x0, x1 = max(0, xi - ri), min(w, xi + ri + 1)
+        y0, y1 = max(0, yi - ri), min(h, yi + ri + 1)
+        if x1 - x0 < 3 or y1 - y0 < 3:
+            return None
+        patch = luma[y0:y1, x0:x1]
+        yy, xx = np.mgrid[y0:y1, x0:x1]
+        rad = np.hypot(xx - x, yy - y)
+        if bg is None:
+            ring = patch[(rad >= 0.7 * ri) & (rad <= ri)]
+            bg = float(np.percentile(ring if ring.size else patch, 25))
+        core = rad <= max(1.5, fwhm / 2.0)
+        if not core.any():
+            return None
+        core_vals = np.where(core, patch, -np.inf)
+        peak_idx = np.unravel_index(int(np.argmax(core_vals)), patch.shape)
+        peak = float(patch[peak_idx])
+        amp = peak - bg
+        if amp <= 1e-4:
+            return None
+        seed = np.zeros(patch.shape, dtype=bool)
+        seed[peak_idx] = True
+        comp = _grow_region(seed, patch >= bg + 0.5 * amp)
+        # Touching the image border isn't evidence of extent - only the
+        # window's own edges inside the image count.
+        touches = ((y0 > 0 and comp[0, :].any()) or (y1 < h and comp[-1, :].any())
+                   or (x0 > 0 and comp[:, 0].any()) or (x1 < w and comp[:, -1].any()))
+        if not touches or r >= max_window:
+            break
+        r = min(float(max_window), r * 2.0)
+
+    shp = _moments_shape((patch - bg) * comp, xx, yy)
+    if shp is None:
+        return None
+    cx, cy, elong = shp
+    area = int(comp.sum())
+    core_mask = _grow_region(seed, patch >= bg + 0.9 * amp)
+    # clipped pixels in the object's own core, not just anywhere in its
+    # blob (a clipped star embedded in a nebula doesn't make the nebula
+    # "saturated")
+    saturated = int(np.count_nonzero(patch[core_mask] >= NONSTELLAR_SATURATION_FRAC * clip_level)) >= 3
+
+    # Close double/multiple star: the merged half-max blob pinches in
+    # between the members (waist <= NONSTELLAR_DOUBLE_WAIST_HALF) and the
+    # brighter part (>= 75% of the amplitude) splits or nearly splits into
+    # their two cores (<= NONSTELLAR_DOUBLE_WAIST_CORE). Calibrated on a
+    # real field: every galaxy there failed at least one of the two, or
+    # was too elongated for a pair (NONSTELLAR_DOUBLE_MAX_ELONG).
+    n_peaks = 1
+    if 1.4 < elong <= NONSTELLAR_DOUBLE_MAX_ELONG:
+        wts = (patch - bg) * comp
+        sw = float(wts.sum())
+        cxx = float((wts * (xx - cx) ** 2).sum() / sw)
+        cyy = float((wts * (yy - cy) ** 2).sum() / sw)
+        cxy = float((wts * (xx - cx) * (yy - cy)).sum() / sw)
+        theta = 0.5 * math.atan2(2.0 * cxy, cxx - cyy)
+        ux, uy = math.cos(theta), math.sin(theta)
+        if (_waist_ratio(comp, xx, yy, cx, cy, ux, uy) <= NONSTELLAR_DOUBLE_WAIST_HALF
+                and _waist_ratio(comp & (patch >= bg + 0.75 * amp), xx, yy, cx, cy, ux, uy)
+                <= NONSTELLAR_DOUBLE_WAIST_CORE):
+            n_peaks = 2
+
+    # Edge steepness: the 10%-of-amplitude blob's diameter over the half-
+    # max one. A star (even a big, soft, stretched one) has a short, steep
+    # edge (~1.5-1.6); a galaxy or nebula knot a long faint tail (1.7-2+).
+    # None if the 10% blob runs into the window edge (no measure).
+    low = _grow_region(seed, patch >= bg + 0.1 * amp)
+    low_touch = ((y0 > 0 and low[0, :].any()) or (y1 < h and low[-1, :].any())
+                 or (x0 > 0 and low[:, 0].any()) or (x1 < w and low[:, -1].any()))
+    edge_ratio = None if low_touch else math.sqrt(float(low.sum()) / max(area, 1))
+    # the same at 25% - still measurable on a busy nebula background, where
+    # the 10% blob often runs off into the nebula (stars: ~1.3)
+    mid = _grow_region(seed, patch >= bg + 0.25 * amp)
+    mid_touch = ((y0 > 0 and mid[0, :].any()) or (y1 < h and mid[-1, :].any())
+                 or (x0 > 0 and mid[:, 0].any()) or (x1 < w and mid[:, -1].any()))
+    edge_ratio25 = None if mid_touch else math.sqrt(float(mid.sum()) / max(area, 1))
+
+    core_compact = False
+    core_diam = 2.0 * math.sqrt(float(core_mask.sum()) / math.pi)
+    if core_mask.sum() >= 1:
+        cshp = _moments_shape((patch - bg) * core_mask, xx, yy)
+        core_touch = (core_mask[0, :].any() or core_mask[-1, :].any()
+                      or core_mask[:, 0].any() or core_mask[:, -1].any())
+        core_compact = (cshp is not None and not core_touch and cshp[2] <= NONSTELLAR_MAX_ELONGATION
+                        and core_diam <= max(6.0, 2.0 * fwhm))
+    return {"extended": bool(touches), "elong": elong,
+            "diam": 2.0 * math.sqrt(area / math.pi), "saturated": saturated,
+            "cx": cx, "cy": cy, "n_peaks": n_peaks, "core_compact": bool(core_compact),
+            "core_diam": core_diam, "peak": peak, "edge_ratio": edge_ratio,
+            "edge_ratio25": edge_ratio25,
+            "mask": comp, "core_mask": core_mask, "x0": x0, "y0": y0}
+
+
+def _star_edge(shape):
+    """A star's short steep edge (see measure_source_shape's edge ratios):
+    judged at 10% of the amplitude where that is measurable, else - on a
+    busy nebula background - at 25%, with a compact core required too."""
+    if shape["edge_ratio"] is not None:
+        return shape["edge_ratio"] <= NONSTELLAR_BRIGHT_STAR_MAX_EDGE
+    return (shape["edge_ratio25"] is not None and shape["core_compact"]
+            and shape["edge_ratio25"] <= NONSTELLAR_STAR_MAX_EDGE25)
+
+
+def _bright_round_star(shape, clip_level):
+    """A big unclipped blob that is still a star (see
+    NONSTELLAR_BRIGHT_STAR_*): round, nearly white at its peak, with a
+    star's short steep edge and a compact core."""
+    return (not shape["extended"] and shape["core_compact"]
+            and shape["elong"] <= NONSTELLAR_BRIGHT_STAR_MAX_ELONG
+            and shape["peak"] >= NONSTELLAR_BRIGHT_STAR_PEAK * clip_level
+            and _star_edge(shape))
+
+
+def _oversized_fit(fwhm, shape, ref_fwhm):
+    """True for a detection whose reported FWHM is far bigger than anything
+    actually there (see NONSTELLAR_OVERSIZE_RATIO): many times the blob
+    measured at that spot, or - with no measurable blob at all - many times
+    a typical star of this field."""
+    if fwhm <= NONSTELLAR_OVERSIZE_MIN_FWHM:
+        return False
+    if shape is None:
+        return fwhm > NONSTELLAR_OVERSIZE_RATIO * NONSTELLAR_UNSAT_SIZE_MULT * max(ref_fwhm, 2.0)
+    return fwhm > NONSTELLAR_OVERSIZE_RATIO * max(shape["diam"], 1.0)
+
+
+def filter_nonstellar(full_rgb, stars):
+    """Drops galaxies/nebula knots/nebula edges from `stars` and merges
+    multiple detections of one object (see the note above). full_rgb and
+    stars must share one pixel convention; stars are (x, y, fwhm, amplitude,
+    ...) tuples. Returns (kept, stats): kept in the same tuple form (a merged
+    saturated star re-centred on its blob), stats a dict of counts for the
+    log ("merged", "oversized", "extended", "elongated", "unsaturated",
+    "elong_limit")."""
+    stats = {"merged": 0, "oversized": 0, "extended": 0, "elongated": 0, "unsaturated": 0,
+             "elong_limit": None}
+    if not stars:
+        return list(stars), stats
+    luma = (0.299 * full_rgb[..., 0] + 0.587 * full_rgb[..., 1]
+            + 0.114 * full_rgb[..., 2]).astype(np.float32)
+    h, w = luma.shape
+    clip_level = float(luma.max())
+    claimed = np.zeros((h, w), dtype=bool)
+    ref_fwhm = float(np.median([s[2] for s in stars]))
+    # biggest first, so a blob's own best detection claims it and the
+    # smaller ones sitting on the same plateau merge into it
+    order = sorted(range(len(stars)), key=lambda i: (-stars[i][2], -stars[i][3]))
+    measured = []   # (star index, shape or None)
+    for i in order:
+        x, y, fwhm = stars[i][0], stars[i][1], stars[i][2]
+        xi, yi = int(round(x)), int(round(y))
+        if 0 <= xi < w and 0 <= yi < h and claimed[yi, xi]:
+            stats["merged"] += 1
+            continue
+        shape = measure_source_shape(luma, x, y, fwhm, clip_level)
+        if _oversized_fit(fwhm, shape, ref_fwhm):
+            # Rejected right here, before it can claim anything: what it
+            # measured is usually some small real star inside the patch,
+            # whose own detection must not be merged away into this one.
+            stats["oversized"] += 1
+            continue
+        if shape is not None:
+            # What this object owns, for merging later detections into it:
+            # its bright core (>= 90% of the amplitude - a clipped star's
+            # whole plateau, where the duplicate detections sit), not the
+            # half-max blob, which can be half a nebula full of real stars;
+            # nothing for a close double/multiple (its other members are
+            # separate stars with their own detections).
+            m = None if shape["n_peaks"] >= 2 else shape["core_mask"]
+            if m is not None:
+                x0, y0 = shape["x0"], shape["y0"]
+                claimed[y0:y0 + m.shape[0], x0:x0 + m.shape[1]] |= m
+        measured.append((i, shape))
+
+    compact = [s["elong"] for _i, s in measured if s is not None and not s["extended"]]
+    elong_limit = NONSTELLAR_MAX_ELONGATION
+    if len(compact) >= 20:
+        elong_limit = max(elong_limit,
+                          NONSTELLAR_ELONGATION_FIELD_MULT * float(np.percentile(compact, 90)))
+    stats["elong_limit"] = elong_limit
+    max_unsat_diam = NONSTELLAR_UNSAT_SIZE_MULT * max(ref_fwhm, 2.0)
+
+    kept_idx = []
+    for i, shape in measured:
+        star = stars[i]
+        if shape is None:          # no measurable blob - keep as the detector reported it
+            kept_idx.append((i, star))
+            continue
+        if shape["extended"]:
+            if shape["saturated"] and shape["core_compact"]:
+                kept_idx.append((i, star))      # a clipped star on bright nebula
+            else:
+                stats["extended"] += 1
+        elif shape["elong"] > elong_limit and shape["n_peaks"] < 2:
+            stats["elongated"] += 1
+        elif (not shape["saturated"] and shape["diam"] > max_unsat_diam
+              and not (shape["core_compact"] and shape["core_diam"] <= max_unsat_diam)
+              and not _bright_round_star(shape, clip_level)):
+            # (a star-sized bright core on top of a big faint blob is a
+            # faint star on nebula, not a galaxy - keep it; so is a big,
+            # soft, bright star disc - see _bright_round_star)
+            stats["unsaturated"] += 1
+        else:
+            if shape["n_peaks"] < 2 and (shape["saturated"]
+                                         or _bright_round_star(shape, clip_level)):
+                # One clipped (or big bright) star: its blob's centroid
+                # beats whichever pixel a detector happened to pick (not
+                # for a double - that centroid is between the two stars),
+                # and its visible size beats the detector's FWHM, which on
+                # a flat-topped/soft profile comes out well under it (and
+                # spike length, and whether it gets one, follow the size).
+                star = ((shape["cx"], shape["cy"], max(float(star[2]), shape["diam"]))
+                        + tuple(star[3:]))
+            kept_idx.append((i, star))
+    kept_idx.sort(key=lambda t: t[0])   # original order
+    return [s for _i, s in kept_idx], stats
 
 
 # ---------------------------------------------------------------------------
@@ -1619,16 +2170,21 @@ def _normalize_float01(arr):
     return ((arr - lo) / span).astype(np.float32)
 
 
-def _load_fits(path):
+def _load_fits(path, return_header=False):
     """Loads a FITS file into the same "raw" (row 0 = bottom, FITS' own
     native order) (H,W,3) float01 contract SirilWorker.fetch_full() returns
-    - see FileWorker's class docstring for why this matters."""
+    - see FileWorker's class docstring for why this matters. A file written
+    with ROWORDER = 'TOP-DOWN' (Siril does this, e.g. after a "TOP-DOWN
+    mirror") stores row 0 = top instead and is flipped here to match -
+    otherwise standalone mode showed (and processed) it upside down. With
+    return_header=True returns (array, header) so a later save can keep the
+    original keywords."""
     from astropy.io import fits
     with fits.open(path) as hdul:
-        data = None
+        data, header = None, None
         for hdu in hdul:
             if getattr(hdu, "data", None) is not None:
-                data = hdu.data
+                data, header = hdu.data, hdu.header.copy()
                 break
     if data is None:
         raise ValueError("No image data found in this FITS file.")
@@ -1636,33 +2192,118 @@ def _load_fits(path):
     out = to_hwc(to_float01(data))
     if np.issubdtype(data.dtype, np.floating):
         out = _normalize_float01(out)
-    return out
+    if str(header.get("ROWORDER", "")).strip().upper() == "TOP-DOWN":
+        out = out[::-1, :, :]
+    return (out, header) if return_header else out
+
+
+def _focal_from_header(header):
+    """(focal_mm, how) from one FITS header, or (None, None): the FOCALLEN
+    keyword, else the plate scale of a WCS solution (CDELT/CD, deg/px) with
+    the pixel size (XPIXSZ, um) - Siril keeps both after plate solving even
+    when a later step dropped FOCALLEN."""
+    try:
+        fl = float(header.get("FOCALLEN") or 0)
+    except (TypeError, ValueError):
+        fl = 0.0
+    if fl > 0:
+        return fl, "FOCALLEN"
+    try:
+        pix_um = float(header.get("XPIXSZ") or 0)
+        scale = abs(float(header.get("CDELT2") or header.get("CDELT1") or 0))
+        if not scale:
+            cd11, cd21 = float(header.get("CD1_1") or 0), float(header.get("CD2_1") or 0)
+            scale = math.hypot(cd11, cd21)
+        if pix_um > 0 and scale > 0:
+            fl = pix_um * 1e-3 / math.tan(math.radians(scale))
+            if 10.0 <= fl <= 20000.0:
+                return fl, "plate scale + XPIXSZ"
+    except (TypeError, ValueError):
+        pass
+    return None, None
+
+
+# Sibling files looked at when an image's own header has no focal length
+# (newest first, header only) and how closely they must agree with each
+# other to be trusted.
+_SIBLING_FITS_MAX = 40
+_SIBLING_FOCAL_TOLERANCE = 0.05
+
+
+def find_focal_length(path, own_header=None):
+    """(focal_mm, source) for the FITS image at `path`, or (None, None).
+    Processing chains often lose FOCALLEN (a tool that writes a fresh file
+    keeps only the pixels - confirmed on a real Witch Head stack: the
+    finished image had none, while the original stack and the plate-solved
+    starless file in the same folder had 505mm), so when the image's own
+    header (own_header, or read from `path`) doesn't say, the other FITS
+    files in the same folder - the earlier steps of the same processing,
+    usually - are asked too: their focal lengths are used only if they
+    all agree within _SIBLING_FOCAL_TOLERANCE (one folder can hold several
+    setups). `source` says where the value came from, for the log and the
+    Magic Wand report."""
+    try:
+        from astropy.io import fits
+    except Exception:
+        return None, None
+    try:
+        if own_header is None and path and os.path.isfile(path):
+            own_header = fits.getheader(path)
+        if own_header is not None:
+            fl, how = _focal_from_header(own_header)
+            if fl:
+                return fl, ("declared" if how == "FOCALLEN" else f"from this file's {how}")
+    except Exception:
+        pass
+    folder = os.path.dirname(os.path.abspath(path)) if path else None
+    if not folder or not os.path.isdir(folder):
+        return None, None
+    try:
+        names = [n for n in os.listdir(folder)
+                 if os.path.splitext(n)[1].lower() in _FITS_EXTS
+                 and os.path.normcase(os.path.join(folder, n)) != os.path.normcase(os.path.abspath(path))]
+        names.sort(key=lambda n: os.path.getmtime(os.path.join(folder, n)), reverse=True)
+    except OSError:
+        return None, None
+    found = []
+    for n in names[:_SIBLING_FITS_MAX]:
+        try:
+            fl, _how = _focal_from_header(fits.getheader(os.path.join(folder, n)))
+        except Exception:
+            continue
+        if fl:
+            found.append((fl, n))
+    if not found:
+        return None, None
+    vals = np.array([f for f, _n in found])
+    med = float(np.median(vals))
+    if np.any(np.abs(vals - med) > _SIBLING_FOCAL_TOLERANCE * med):
+        return None, None
+    shown = ", ".join(n for _f, n in found[:3]) + (f" +{len(found) - 3} more" if len(found) > 3 else "")
+    return med, f"from other files in the same folder ({shown})"
 
 
 def _read_fits_focal_length(path):
-    """The telescope's focal length in mm, from the standard FOCALLEN FITS
-    keyword - None if missing/zero/unparsable (not every FITS file carries
-    it) or on any error, so the caller falls back to the hand-tuned
-    defaults. Reads only the header (no pixel data), so this is cheap even
-    on a large file."""
-    try:
-        from astropy.io import fits
-        with fits.open(path) as hdul:
-            for hdu in hdul:
-                fl = hdu.header.get("FOCALLEN")
-                if fl:
-                    fl = float(fl)
-                    return fl if fl > 0 else None
-    except Exception:
-        pass
-    return None
+    """The telescope's focal length in mm for the FITS file at `path` (see
+    find_focal_length) - None if it can't be found."""
+    return find_focal_length(path)[0]
 
 
-def _save_fits(path, rgb_display, bit_depth):
+# Structural keywords astropy writes itself from the data - never copied
+# from a source header into a saved file.
+_FITS_STRUCTURAL_KEYS = {"SIMPLE", "BITPIX", "NAXIS", "NAXIS1", "NAXIS2", "NAXIS3",
+                         "EXTEND", "BZERO", "BSCALE", "ROWORDER", "END",
+                         "CHECKSUM", "DATASUM"}
+
+
+def _save_fits(path, rgb_display, bit_depth, header=None):
     """rgb_display is (H,W,3) float01 in display convention (row 0 = top,
     the same convention App hands to SirilWorker.push_rgb) - FITS' own
     on-disk convention is row 0 = bottom, so this flips once before writing,
-    mirroring SirilWorker.push_rgb's own display -> raw flip."""
+    mirroring SirilWorker.push_rgb's own display -> raw flip. `header` (the
+    source file's, optional) is carried over minus its structural keywords,
+    so FOCALLEN, the pixel size, a WCS solution etc. survive the round trip
+    instead of being lost the way a fresh header loses them."""
     from astropy.io import fits
     raw = rgb_display[::-1, :, :]
     chw = np.transpose(np.clip(raw, 0.0, 1.0), (2, 0, 1))
@@ -1670,7 +2311,21 @@ def _save_fits(path, rgb_display, bit_depth):
         data = (chw * 65535.0 + 0.5).astype(np.uint16)
     else:
         data = chw.astype(np.float32)
-    fits.PrimaryHDU(data=data).writeto(path, overwrite=True)
+    hdu = fits.PrimaryHDU(data=data)
+    if header is not None:
+        for card in header.cards:
+            if card.keyword in _FITS_STRUCTURAL_KEYS or not card.keyword:
+                continue
+            try:
+                if card.keyword in ("HISTORY", "COMMENT"):
+                    hdu.header.add_history(str(card.value)) if card.keyword == "HISTORY" \
+                        else hdu.header.add_comment(str(card.value))
+                else:
+                    hdu.header[card.keyword] = (card.value, card.comment)
+            except Exception:
+                pass
+        hdu.header.add_history("frankSpikes")
+    hdu.writeto(path, overwrite=True)
 
 
 def _load_tiff(path):
@@ -1770,7 +2425,11 @@ def _detect_stars_standalone(raw_rgb, max_stars=6000):
 
     luma = (0.299 * raw_rgb[..., 0] + 0.587 * raw_rgb[..., 1]
             + 0.114 * raw_rgb[..., 2]).astype(np.float64)
-    _mean, median, std = sigma_clipped_stats(luma, sigma=3.0, maxiters=5)
+    # Background level/noise from a regular subsample: the same numbers to
+    # well under a percent, at a fraction of the cost (sigma-clipping the
+    # full 24-megapixel frame alone took ~2.3s of every Reload).
+    step = max(1, int(math.sqrt(luma.size / 2_000_000)))
+    _mean, median, std = sigma_clipped_stats(luma[::step, ::step], sigma=3.0, maxiters=5)
     if not (std > 0):
         return []
     # photutils renamed the "cap the candidate count" kwarg (brightest ->
@@ -2041,6 +2700,21 @@ FLARE_RAY_ANGLE_SAMPLES = 1440  # 0.25 deg
 
 
 def _flare_ray_table(n_spikes, rotation_deg, symmetry, seed, radius_px, fwhm_px):
+    """Cached front for _flare_ray_table_uncached: a pan or a re-render at
+    the same zoom asks for exactly the same tables again (same stars, same
+    sizes), and building one is a good part of each soft flare's cost. The
+    returned arrays are shared - callers only read them."""
+    return _flare_ray_table_cached(int(n_spikes), float(rotation_deg), float(symmetry),
+                                   tuple(int(v) for v in seed), round(float(radius_px), 3),
+                                   round(float(fwhm_px), 3))
+
+
+@functools.lru_cache(maxsize=8192)
+def _flare_ray_table_cached(n_spikes, rotation_deg, symmetry, seed, radius_px, fwhm_px):
+    return _flare_ray_table_uncached(n_spikes, rotation_deg, symmetry, list(seed), radius_px, fwhm_px)
+
+
+def _flare_ray_table_uncached(n_spikes, rotation_deg, symmetry, seed, radius_px, fwhm_px):
     """(bands, angle samples) table of the flare's angular ray pattern,
     normalised to mean 1 in every band, plus the band radii (px).
     symmetry (0-1): 1 = the same rays repeat exactly in every wedge between
@@ -2304,6 +2978,64 @@ def _star_jitter_pair(x, y):
     return a, b
 
 
+def _star_look(fwhm, forced, override, anchors_sorted, twinkle):
+    """The look parameters one star renders with (see render_spike_layer),
+    or None when it gets nothing at all."""
+    min_diameter = anchors_sorted[0]["diam"]
+    if override is not None:
+        return override
+    if fwhm < min_diameter and not forced:
+        if twinkle <= 0:
+            return None
+        # A tiny fixed hint instead of nothing - see TWINKLE_* above.
+        return {"length": TWINKLE_LENGTH_MULT, "intensity": twinkle * TWINKLE_INTENSITY_SCALE,
+                "thickness": TWINKLE_THICKNESS, "soft_flare": 0.0,
+                "flare_reach": SPIKE_FLARE_REACH_DEFAULT, "flare_rays": 0.0, "ring_flare": 0.0,
+                "ring_diam": SPIKE_RING_DIAM_DEFAULT, "flare_saturation": 0.0,
+                "rainbow": 0.0, "saturation": 100.0}
+    # Forced stars smaller than the smallest anchor use that anchor's look
+    # exactly (clamped), never an extrapolation past it - only the actual
+    # ray/flare geometry still scales with the star's real (smaller) fwhm.
+    return _interp_anchor_params(anchors_sorted, max(fwhm, min_diameter))
+
+
+def spike_ray_hit(stars, cfg, fx, fy, tol_px):
+    """Index into `stars` (render_spike_layer's (x, y, fwhm, amp, color,
+    forced, override) list) of the star whose rendered spike RAY passes
+    within tol_px (full-resolution px) of (fx, fy) - so a Ctrl+Click on a
+    spike, anywhere along it, finds the star it belongs to, even far from
+    the star itself. Same geometry as render_spike_layer (look, length
+    jitter, ray angles); the nearest ray wins. None if no ray is that close."""
+    if not stars:
+        return None
+    anchors_sorted = sorted(cfg["anchors"], key=lambda a: a["diam"])
+    twinkle = max(0.0, min(100.0, cfg.get("twinkle", 0.0)))
+    jitter_amt = max(0.0, min(100.0, cfg.get("variation", 0.0))) / 100.0
+    num_rays = cfg["rays"]
+    dirs = [(math.cos(math.radians(cfg["rotation"] + i * 360.0 / num_rays)),
+             math.sin(math.radians(cfg["rotation"] + i * 360.0 / num_rays)))
+            for i in range(num_rays)]
+    best, best_d = None, None
+    for idx, (x, y, fwhm, _amp, _color, forced, override) in enumerate(stars):
+        dx, dy = fx - x, fy - y
+        p = _star_look(fwhm, forced, override, anchors_sorted, twinkle)
+        if p is None or p["intensity"] <= 0:
+            continue
+        jx, _jr = _star_jitter_pair(x, y)
+        length = fwhm * p["length"] * (1.0 + jx * jitter_amt * 0.12)
+        if length < 1.5 or dx * dx + dy * dy > (length + tol_px) ** 2:
+            continue
+        reach = tol_px + 0.5 * p["thickness"]
+        for ux, uy in dirs:
+            along = dx * ux + dy * uy
+            if along < 0 or along > length:
+                continue
+            d = abs(-dx * uy + dy * ux)
+            if d <= reach and (best_d is None or d < best_d):
+                best, best_d = idx, d
+    return best
+
+
 def render_spike_layer(out_shape, view_x0, view_y0, view_w, view_h, stars, cfg):
     """Render an additive (H,W,3) glow layer - spikes, soft flare and ring
     flare combined - for a [view_x0, view_y0, view_w, view_h] window of the
@@ -2358,23 +3090,9 @@ def render_spike_layer(out_shape, view_x0, view_y0, view_w, view_h, stars, cfg):
     max_amp = max((a for (_, _, _, a, _c, _f, _o) in stars), default=1.0) or 1.0
 
     for (x, y, fwhm, amp, color, forced, override) in stars:
-        if override is not None:
-            p = override
-        elif fwhm < min_diameter and not forced:
-            if twinkle <= 0:
-                continue
-            # A tiny fixed hint instead of nothing - see TWINKLE_* above.
-            p = {"length": TWINKLE_LENGTH_MULT, "intensity": twinkle * TWINKLE_INTENSITY_SCALE,
-                 "thickness": TWINKLE_THICKNESS, "soft_flare": 0.0,
-                 "flare_reach": SPIKE_FLARE_REACH_DEFAULT, "flare_rays": 0.0, "ring_flare": 0.0,
-                 "ring_diam": SPIKE_RING_DIAM_DEFAULT, "flare_saturation": 0.0,
-                 "rainbow": 0.0, "saturation": 100.0}
-        else:
-            # Forced stars smaller than the smallest anchor use that
-            # anchor's look exactly (clamped), never an extrapolation past
-            # it - only the actual ray/flare geometry below still scales
-            # with the star's real (smaller) fwhm, same as any other star.
-            p = _interp_anchor_params(anchors_sorted, max(fwhm, min_diameter))
+        p = _star_look(fwhm, forced, override, anchors_sorted, twinkle)
+        if p is None:
+            continue
 
         margin = fwhm * max(p["length"], 6.0) + fwhm
         if not (view_x0 - margin <= x <= view_x0 + view_w + margin and
@@ -2553,14 +3271,35 @@ class SirilWorker:
 
     def get_focal_length(self):
         """The telescope's focal length in mm, from the FITS header Siril
-        already parsed for this image - None if missing/zero (an unusual
-        but real case: not every FITS file carries this keyword) or on any
-        error, so the caller can fall back to the hand-tuned defaults."""
+        already parsed for this image or, when that has none (processing
+        often drops it), recovered via find_focal_length - None if neither
+        works, so the caller can fall back to the hand-tuned defaults."""
+        fl, self._focal_source = self._find_focal_length()
+        return fl
+
+    def _find_focal_length(self):
         try:
             fl = float(self.siril.get_image_keywords().focal_length)
-            return fl if fl > 0 else None
+            if fl > 0:
+                return fl, "declared"
         except Exception:
-            return None
+            pass
+        # Not in the loaded image's keywords: ask the file on disk and its
+        # neighbours (see find_focal_length) - needs astropy in Siril's
+        # Python environment, silently skipped without it.
+        try:
+            name = self.siril.get_image_filename()
+            if name and not os.path.isabs(name):
+                name = os.path.join(self.get_wd(), name)
+            if name:
+                return find_focal_length(name)
+        except Exception:
+            pass
+        return None, None
+
+    def get_focal_source(self):
+        """Where the last get_focal_length value came from."""
+        return getattr(self, "_focal_source", None)
 
     def _findstar_raw(self, maxstars=2000):
         """One findstar + get_image_stars round-trip over whatever is
@@ -2732,7 +3471,9 @@ class FileWorker:
         self._raw_rgb = None    # (H,W,3) float01, raw (row 0 = bottom) order
         self._shape = None      # (h, w)
         self._src_ext = None    # source file extension, used to pick a Save As default
-        self._focal_length = None  # mm, from the FITS header - None if unavailable (TIFF/JPG/PNG)
+        self._focal_length = None  # mm, see find_focal_length - None if unavailable
+        self._focal_source = None
+        self._header = None        # source FITS header, carried over on Save As
         self.last_rgb = None    # most recent Process() result, display order - cached
         # for File > Save As (re-saving without recomputing) since App.push_rgb
         # can't itself open a file dialog (called from a background thread).
@@ -2761,8 +3502,9 @@ class FileWorker:
         the library itself can't parse), left to the caller (App._on_open_file,
         on the main thread) to report via a message box."""
         ext = os.path.splitext(path)[1].lower()
+        header = None
         if ext in _FITS_EXTS:
-            arr = _load_fits(path)
+            arr, header = _load_fits(path, return_header=True)
         elif ext in _TIFF_EXTS:
             arr = _load_tiff(path)
         elif ext in _RASTER_EXTS:
@@ -2773,10 +3515,20 @@ class FileWorker:
         self._raw_rgb = arr
         self._shape = arr.shape[:2]
         self._src_ext = ext
-        self._focal_length = _read_fits_focal_length(path) if ext in _FITS_EXTS else None
+        self._header = header
+        # A TIFF/JPG/PNG has no header of its own, but is often exported
+        # next to the FITS files it came from - find_focal_length asks them.
+        try:
+            self._focal_length, self._focal_source = find_focal_length(path, own_header=header)
+        except Exception:
+            self._focal_length, self._focal_source = None, None
 
     def get_focal_length(self):
         return self._focal_length
+
+    def get_focal_source(self):
+        """Where get_focal_length's value came from (see find_focal_length)."""
+        return self._focal_source
 
     def get_stars(self):
         h, _w = self._shape
@@ -2805,7 +3557,7 @@ class FileWorker:
         if bit_depth is None:
             bit_depth = 32 if ext in (".fit", ".fits", ".fts") else 16
         if ext in _FITS_EXTS:
-            _save_fits(path, rgb_float01, bit_depth)
+            _save_fits(path, rgb_float01, bit_depth, header=self._header)
         elif ext in _TIFF_EXTS:
             _save_tiff(path, rgb_float01, bit_depth)
         elif ext in _RASTER_EXTS:
@@ -2975,8 +3727,14 @@ class App:
         self.full_shape = None  # (h, w) of the original image
         self.view_cx = 0.5
         self.view_cy = 0.5
-        self._hires_rgb = None
-        self._hires_wh = None
+        # Last hi-res render of (an area around) the visible crop: dict with
+        # "rgb" (float array at display resolution for zoom < 1, full-res
+        # otherwise), "x"/"y"/"w"/"h" (the full-res area it covers),
+        # "zoom" (the zoom it was rendered for) and "tk" (its cached
+        # on-screen PhotoImage) - or None. Positioned by offset on every
+        # redraw, so panning moves it instantly instead of re-rendering.
+        self._hires = None
+        self._img_cache = {}   # slot -> (source array, PIL image / PhotoImage)
         self._hires_gen = 0
         self._hires_after_id = None
         self._hires_inflight = False  # a hi-res fetch thread is currently running
@@ -3744,6 +4502,34 @@ class App:
                     f"clipped/flat-topped core, so these were missed regardless of the "
                     f"Minimum diameter slider or the maxstars cap")
                 stars = stars + extra
+            try:
+                soft = detect_soft_bright_stars(full_rgb, stars)
+            except Exception as e:
+                self.worker.log(f"frankSpikes: soft-star supplement failed: {e}")
+                soft = []
+            if soft:
+                self.worker.log(
+                    f"frankSpikes: +{len(soft)} big soft star(s) found directly in the pixel "
+                    f"data - too wide and too smooth for the main star finder")
+                stars = stars + soft
+
+            # Galaxies, nebula knots and bright nebula edges out (and one
+            # detection per object) BEFORE anything below derives sizes,
+            # percentiles or the Magic Wand's cutoff from this list - see
+            # filter_nonstellar.
+            if stars:
+                try:
+                    n_before = len(stars)
+                    stars, nstats = filter_nonstellar(full_rgb, stars)
+                    self.worker.log(
+                        f"frankSpikes: non-stellar filter kept {len(stars)}/{n_before} - "
+                        f"merged {nstats['merged']} duplicate detection(s), rejected "
+                        f"{nstats['oversized']} oversized fit(s) (huge FWHM over nebula), "
+                        f"{nstats['extended']} extended (nebula), {nstats['elongated']} "
+                        f"elongated (axis ratio > {nstats['elong_limit']:.2f}, galaxies) and "
+                        f"{nstats['unsaturated']} big-but-unsaturated (round galaxies/knots)")
+                except Exception as e:
+                    self.worker.log(f"frankSpikes: non-stellar filter failed, keeping all: {e}")
 
             # Scales the default spike Length (per-anchor and Simple/
             # Uniform alike) to this image's own telescope focal length -
@@ -3762,6 +4548,10 @@ class App:
             intensity_scale = focal_calib["intensity_scale"]
             diam_scale = focal_calib["diam_scale"]
             if focal_length:
+                fsrc = getattr(self.worker, "get_focal_source", lambda: None)()
+                if fsrc and fsrc != "declared":
+                    self.worker.log(f"frankSpikes: FOCALLEN missing from this image - "
+                                     f"{focal_length:.0f}mm recovered {fsrc}")
                 self.worker.log(
                     f"frankSpikes: focal length={focal_length:.0f}mm -> default spike "
                     f"length scaled x{length_scale:.2f}, thickness x{thickness_scale:.2f}, "
@@ -3880,7 +4670,7 @@ class App:
         While zoomed in (zoom_mode == "manual"), only the visible crop is
         recomputed - the Fit raster covers the WHOLE image and isn't even
         on screen right now (_redraw_canvas's manual branch draws from
-        _hires_rgb, not _preview_rgb), so redoing it on every drag tick
+        the hi-res crop, not _preview_rgb), so redoing it on every drag tick
         was pure wasted work, worse the larger the image. It catches up in
         one shot as soon as the framing/zoom actually changes back to Fit
         (see _zoom_fit) or the view pans/zooms again (both already
@@ -4031,28 +4821,35 @@ class App:
     def _apply_spike_wand(self):
         """Sets ONLY the spike sliders from this image's focal length and
         detected stars (see compute_spike_wand) and returns the report -
-        in whichever mode is active (Simple's single slider set, or the
-        Per size tabs), never switching it. Leaves the ray count, the
-        flare rays/ring/symmetry settings and per-star edits as they are.
+        the Per size tabs (switching to Per size mode if needed) and
+        Simple's slider set alike. Leaves the ray count, flare symmetry,
+        rainbow spacing and per-star edits as they are.
         Run on the button and automatically once an image has loaded."""
         try:
             focal_length = self.worker.get_focal_length()
         except Exception as e:
             self.worker.log(f"frankSpikes: couldn't read focal length: {e}")
             focal_length = None
+        focal_source = getattr(self.worker, "get_focal_source", lambda: None)()
         shape = self._pristine_full.shape if self._pristine_full is not None else self.full_shape
-        mode = self.spike_mode.get()
+        switched = self.spike_mode.get() != "per_size"
         sw = compute_spike_wand(self._stars, focal_length, shape,
-                                current_rotation=self.spike_rotation.get(), mode=mode)
-        if mode == "per_size":
-            for av, values in zip(self.spike_anchors, sw["spike_anchors"]):
-                for key, value in values.items():
-                    av[key].set(value)
-        else:
-            self.spike_uniform_min_diam.set(sw["spike_simple"]["min_diam"])
-            for key, value in sw["spike_simple"].items():
-                if key != "min_diam":
-                    self.spike_uniform[key].set(value)
+                                current_rotation=self.spike_rotation.get(), mode="per_size",
+                                focal_source=focal_source)
+        # Per size is the mode that can give the natural look (see
+        # magic_wand_spikes); Simple gets its closest equivalent too, so
+        # switching back by hand doesn't land on stale values.
+        for av, values in zip(self.spike_anchors, sw["spike_anchors"]):
+            for key, value in values.items():
+                av[key].set(value)
+        self.spike_uniform_min_diam.set(sw["spike_simple"]["min_diam"])
+        for key, value in sw["spike_simple"].items():
+            if key != "min_diam":
+                self.spike_uniform[key].set(value)
+        if switched:
+            self.spike_mode.set("per_size")
+            self._last_spike_mode = "per_size"
+            self._update_spike_mode_ui()
         g = sw["spike_globals"]
         self.spike_sharpness.set(g["sharpness"])
         self.spike_variation.set(g["variation"])
@@ -4060,8 +4857,12 @@ class App:
         self.spike_rotation.set(g["rotation"])
         self._update_all_labels()
         self._on_spike_slider()
-        self.worker.log("frankSpikes Magic Wand (spikes):\n" + sw["report"])
-        return sw["report"]
+        report = sw["report"]
+        if switched:
+            report += ("\n- Switched to Per size mode: only it can give the smallest spiked "
+                       "stars short spikes and the brightest long ones")
+        self.worker.log("frankSpikes Magic Wand (spikes):\n" + report)
+        return report
 
     def _on_spike_magic_wand(self):
         """Spike Magic Wand button (spike panel)."""
@@ -4446,8 +5247,7 @@ class App:
 
     def _zoom_fit(self):
         self.zoom_mode = "fit"
-        self._hires_rgb = None
-        self._hires_wh = None
+        self._hires = None
         if self.loaded:
             # Refreshes the Fit raster (skipped on every tone-slider tick
             # while zoomed in - see _on_tone_slider) with whatever the
@@ -4540,16 +5340,16 @@ class App:
             return ix * fw / pw, iy * fh / ph
 
         x0, y0, crop_w, crop_h = self._compute_crop(cw, ch)
-        actual_w, actual_h = self._hires_wh if self._hires_wh is not None else (crop_w, crop_h)
         # Same reasoning as the fit branch above - match _redraw_canvas's
-        # manual-mode sizing exactly.
-        disp_w = max(1, int(round(actual_w * self.zoom_pct)))
-        disp_h = max(1, int(round(actual_h * self.zoom_pct)))
+        # manual-mode sizing exactly (the visible framing is always the
+        # current crop at zoom_pct, whatever raster is drawn into it).
+        disp_w = max(1, int(round(crop_w * self.zoom_pct)))
+        disp_h = max(1, int(round(crop_h * self.zoom_pct)))
         ox, oy = cw / 2 - disp_w / 2, ch / 2 - disp_h / 2
-        ix, iy = (cx - ox) / self.zoom_pct, (cy - oy) / self.zoom_pct
-        if not (0 <= ix < actual_w and 0 <= iy < actual_h):
+        ix, iy = (cx - ox) * crop_w / disp_w, (cy - oy) * crop_h / disp_h
+        if not (0 <= ix < crop_w and 0 <= iy < crop_h):
             return None, None
-        return x0 + ix * crop_w / actual_w, y0 + iy * crop_h / actual_h
+        return x0 + ix, y0 + iy
 
     def _full_to_canvas(self, fx, fy):
         """Inverse of _canvas_to_full: full-resolution image pixel
@@ -4571,13 +5371,10 @@ class App:
             return ix * self.zoom_pct + ox, iy * self.zoom_pct + oy
 
         x0, y0, crop_w, crop_h = self._compute_crop(cw, ch)
-        actual_w, actual_h = self._hires_wh if self._hires_wh is not None else (crop_w, crop_h)
-        disp_w = max(1, int(round(actual_w * self.zoom_pct)))
-        disp_h = max(1, int(round(actual_h * self.zoom_pct)))
+        disp_w = max(1, int(round(crop_w * self.zoom_pct)))
+        disp_h = max(1, int(round(crop_h * self.zoom_pct)))
         ox, oy = cw / 2 - disp_w / 2, ch / 2 - disp_h / 2
-        ix = (fx - x0) * actual_w / crop_w
-        iy = (fy - y0) * actual_h / crop_h
-        return ix * self.zoom_pct + ox, iy * self.zoom_pct + oy
+        return (fx - x0) * disp_w / crop_w + ox, (fy - y0) * disp_h / crop_h + oy
 
     def _find_nearby_star(self, fx, fy):
         """Nearest detected or manually-added star within a small, fixed
@@ -4607,6 +5404,32 @@ class App:
                 best, best_d = ("manual", mid), d
         return best
 
+    def _find_spike_ray_at(self, sx, sy, fx, fy):
+        """("auto", index) | ("manual", id) of the star whose rendered spike
+        ray passes under the click at screen (sx, sy) = full-res (fx, fy),
+        or None - see spike_ray_hit. The tolerance is a few SCREEN pixels
+        (converted to full-res px at the current zoom), so a thin ray is
+        just as easy to hit zoomed out as at 100%."""
+        if not self.spike_enabled.get():
+            return None
+        keys, stars = [], []
+        for i, (x, y, fwhm, amp, color) in enumerate(self._stars):
+            if i in self._spike_disabled:
+                continue
+            keys.append(("auto", i))
+            stars.append((x, y, fwhm, amp, color, i in self._spike_forced,
+                          self._spike_star_overrides.get(("auto", i))))
+        for (mid, x, y, fwhm, amp, color) in self._spike_manual:
+            keys.append(("manual", mid))
+            stars.append((x, y, fwhm, amp, color, True,
+                          self._spike_star_overrides.get(("manual", mid))))
+        ax, ay = self._canvas_to_full(sx + 6, sy)
+        if ax is None:
+            ax, ay = self._canvas_to_full(sx - 6, sy)
+        tol = ((ax - fx) ** 2 + (ay - fy) ** 2) ** 0.5 if ax is not None else 6.0
+        idx = spike_ray_hit(stars, self._spike_config(), fx, fy, max(1.5, tol))
+        return keys[idx] if idx is not None else None
+
     def _on_canvas_shift_click(self, event):
         """Shift+Click: select a star for individual editing, or deselect
         if the click didn't land on one (empty space, or outside the
@@ -4631,6 +5454,13 @@ class App:
                              f"zoom_pct={self.zoom_pct:.4f} -> outside the displayed image, ignored")
             return
         hit = self._find_nearby_star(fx, fy)
+        on_ray = False
+        if hit is None:
+            # Not on a star itself - maybe on one of its spikes, far from
+            # it: that removes the spike (handy for a false positive whose
+            # rays are the only obvious thing on screen).
+            hit = self._find_spike_ray_at(event.x, event.y, fx, fy)
+            on_ray = hit is not None
         if hit is not None:
             kind, i = hit
             if kind == "manual":
@@ -4650,12 +5480,12 @@ class App:
                                  f"full-res ({fx:.1f},{fy:.1f}) - matched AUTO star #{i} at "
                                  f"({hx:.1f},{hy:.1f}) fwhm={fwhm:.1f} "
                                  f"[distance from click: {((hx-fx)**2+(hy-fy)**2)**0.5:.1f}px] "
-                                 f"- toggling that star, NOT adding a new one at the click point")
+                                 f"{' (clicked on its spike)' if on_ray else ''} - toggling that star, NOT adding a new one at the click point")
                 # A star findstar detected can still be below the current
                 # min-diameter threshold, so "is it currently showing a
                 # spike" depends on more than just the disabled set.
-                showing = (i not in self._spike_disabled and
-                           (fwhm >= self._spike_min_diameter() or i in self._spike_forced))
+                showing = on_ray or (i not in self._spike_disabled and
+                                     (fwhm >= self._spike_min_diameter() or i in self._spike_forced))
                 if showing:
                     self._spike_disabled.add(i)
                     self._spike_forced.discard(i)
@@ -4723,31 +5553,40 @@ class App:
         y = max(0, min(fh - crop_h, y))
         return x, y, crop_w, crop_h
 
+    def _pil_of(self, arr, slot):
+        """8-bit PIL image of a float01 (H,W,3) array, cached per slot for
+        as long as that slot still holds the very same array object -
+        converting a big raster on every drag/scroll event used to be most
+        of each redraw's cost."""
+        hit = self._img_cache.get(slot)
+        if hit is not None and hit[0] is arr:
+            return hit[1]
+        img = Image.fromarray((np.clip(arr, 0, 1) * 255).astype(np.uint8))
+        self._img_cache[slot] = (arr, img)
+        return img
+
     def _raster_crop_view(self, cw, ch):
         """Instant, local fallback for manual mode: crop/scale the low-res
         raster around the current pan position, using the same framing a
-        real full-res crop would have. Blurrier than the real thing, but it
-        responds to drag/wheel/scrollbar immediately instead of waiting on a
-        round-trip to Siril."""
+        real full-res crop would have (the current crop at zoom_pct).
+        Blurrier than the real thing, but it responds to drag/wheel/
+        scrollbar immediately while the hi-res render catches up."""
+        x, y, crop_w, crop_h = self._compute_crop(cw, ch)
         rh, rw = self._preview_rgb.shape[:2]
         fh, fw = self.full_shape
-        scale_x, scale_y = rw / fw, rh / fh
-        crop_w = max(1, min(rw, int(round(cw / self.zoom_pct * scale_x))))
-        crop_h = max(1, min(rh, int(round(ch / self.zoom_pct * scale_y))))
-        x = int(round(self.view_cx * rw - crop_w / 2))
-        y = int(round(self.view_cy * rh - crop_h / 2))
-        x = max(0, min(rw - crop_w, x))
-        y = max(0, min(rh - crop_h, y))
-        crop = self._preview_rgb[y:y + crop_h, x:x + crop_w]
-        img = Image.fromarray((np.clip(crop, 0, 1) * 255).astype(np.uint8))
-        return img.resize((cw, ch), Image.NEAREST)
+        sx, sy = rw / fw, rh / fh
+        disp_w = max(1, int(round(crop_w * self.zoom_pct)))
+        disp_h = max(1, int(round(crop_h * self.zoom_pct)))
+        src = self._pil_of(self._preview_rgb, "preview")
+        box = (x * sx, y * sy, (x + crop_w) * sx, (y + crop_h) * sy)
+        return src.resize((disp_w, disp_h), Image.BILINEAR, box=box)
 
     def _schedule_hires_fetch(self):
         if self.full_shape is None or self._siril_busy:
             return
         if self._hires_after_id is not None:
             self.root.after_cancel(self._hires_after_id)
-        self._hires_after_id = self.root.after(250, self._start_hires_fetch)
+        self._hires_after_id = self.root.after(150, self._start_hires_fetch)
 
     def _start_hires_fetch(self):
         self._hires_after_id = None
@@ -4765,7 +5604,18 @@ class App:
         ch = self.preview_canvas.winfo_height()
         if cw <= 1 or ch <= 1:
             return
-        crop = self._compute_crop(cw, ch)
+        # A margin around the visible crop, so a short pan right after the
+        # render is still fully covered by real pixels (the hi-res image is
+        # moved by offset while dragging, see _redraw_canvas).
+        x, y, crop_w, crop_h = self._compute_crop(cw, ch)
+        fh, fw = self.full_shape
+        # (zoomed far out the view is most of the image already - a margin
+        # there would mostly add render time)
+        margin = HIRES_MARGIN if self.zoom_pct >= 0.5 else 0.0
+        mx, my = int(crop_w * margin), int(crop_h * margin)
+        x0, y0 = max(0, x - mx), max(0, y - my)
+        x1, y1 = min(fw, x + crop_w + mx), min(fh, y + crop_h + my)
+        crop = (x0, y0, x1 - x0, y1 - y0, self.zoom_pct)
         self._hires_gen += 1
         gen = self._hires_gen
         vals = self._slider_values()
@@ -4781,13 +5631,25 @@ class App:
     def _hires_fetch_thread(self, gen, crop, vals, spike_state, full, hide_bg):
         # Always post something, success or failure - see the matching note
         # in _spike_preview_thread on why this can't just return on error.
-        rgb, actual_wh = None, None
+        result = None
         try:
             # The crop is sliced straight out of the pristine full-resolution
-            # array we already hold in memory - no round trip to Siril, and
-            # the returned size always matches the requested one exactly.
-            req_x, req_y, req_w, req_h = crop
-            rgb = full[req_y:req_y + req_h, req_x:req_x + req_w].copy()
+            # array we already hold in memory - no round trip to Siril.
+            req_x, req_y, req_w, req_h, zoom = crop
+            rgb = full[req_y:req_y + req_h, req_x:req_x + req_w]
+            # Zoomed out, the screen shows fewer pixels than the crop has:
+            # average it down (whole-number factor) BEFORE the adjustments
+            # and spikes, and render those at that size - same picture,
+            # without processing e.g. a 3500x3300 crop at full resolution
+            # for an 865px-wide view (~4s per pan/slider step at 25%).
+            f = int(1.0 / zoom) if zoom < 1.0 else 1
+            if f >= 2:
+                hh, ww = (rgb.shape[0] // f) * f, (rgb.shape[1] // f) * f
+                if hh >= f and ww >= f:
+                    req_w, req_h = ww, hh
+                    rgb = rgb[:hh, :ww].reshape(hh // f, f, ww // f, f, 3).mean(axis=(1, 3))
+            else:
+                rgb = rgb.copy()
             got_h, got_w = rgb.shape[:2]
 
             rgb = apply_cosmetics(rgb, vals)
@@ -4798,16 +5660,17 @@ class App:
                 layer = render_spike_layer((got_h, got_w), req_x, req_y, req_w, req_h,
                                             stars, sparams)
                 rgb = apply_spikes(rgb, layer)
-            actual_wh = (got_w, got_h)
+            result = {"rgb": rgb, "x": req_x, "y": req_y, "w": req_w, "h": req_h,
+                      "zoom": zoom, "tk": None}
         except Exception as e:
             # This is only a high-res preview: on failure we just stay on the
             # local raster fallback instead of popping an error at the user.
-            rgb = None
+            result = None
             try:
                 self.worker.log(f"frankSpikes: hi-res crop fetch failed: {e}")
             except Exception:
                 pass
-        self.queue.put(("hires", (gen, rgb, actual_wh)))
+        self.queue.put(("hires", (gen, result)))
 
     def _original_crop_view(self, cw, ch):
         """Same crop/zoom framing _redraw_canvas's manual-mode hires view
@@ -4842,18 +5705,25 @@ class App:
             # so the displayed label uses a separately-scaled value.
             fh, fw = self.full_shape
             self._display_zoom_pct = self.zoom_pct * (w / fw)
-            img = Image.fromarray((np.clip(source, 0, 1) * 255).astype(np.uint8))
             # int(round(...)), not a bare int() truncation - _canvas_to_full
             # must compute the exact same size or a Ctrl+Click's screen->
             # full-res conversion drifts off whatever's actually on screen.
             disp_w = max(1, int(round(w * self.zoom_pct)))
             disp_h = max(1, int(round(h * self.zoom_pct)))
-            # LANCZOS instead of BILINEAR: this raster already carries real
-            # detail up to PREVIEW_MAX_W now, and BILINEAR was visibly
-            # softening it further on top of that when scaled to fill the
-            # canvas.
-            img = img.resize((disp_w, disp_h), Image.LANCZOS)
-            self._tkimg = ImageTk.PhotoImage(img)
+            # The scaled PhotoImage is cached per (raster, size): a redraw
+            # that only moves overlays (navigator, selection) reuses it.
+            slot = ("fit", disp_w, disp_h)
+            hit = self._img_cache.get("fit_tk")
+            if hit is not None and hit[0] is source and hit[1] == slot:
+                self._tkimg = hit[2]
+            else:
+                img = self._pil_of(source, "src" if self._show_original else "preview")
+                # LANCZOS instead of BILINEAR: this raster already carries
+                # real detail up to PREVIEW_MAX_W now, and BILINEAR was
+                # visibly softening it further when scaled to fill the canvas.
+                img = img.resize((disp_w, disp_h), Image.LANCZOS)
+                self._tkimg = ImageTk.PhotoImage(img)
+                self._img_cache["fit_tk"] = (source, slot, self._tkimg)
             canvas.delete("all")
             canvas.create_image(cw // 2, ch // 2, image=self._tkimg, anchor="center")
             self.hbar.set(0.0, 1.0)
@@ -4862,22 +5732,39 @@ class App:
             # Already native-resolution-relative here (100% really is 1
             # screen pixel per real image pixel), unlike the fit branch.
             self._display_zoom_pct = self.zoom_pct
-            if self._show_original:
-                img = self._original_crop_view(cw, ch)
-            elif self._hires_rgb is not None:
-                actual_w, actual_h = self._hires_wh
-                disp_w = max(1, int(round(actual_w * self.zoom_pct)))
-                disp_h = max(1, int(round(actual_h * self.zoom_pct)))
-                img = Image.fromarray((np.clip(self._hires_rgb, 0, 1) * 255).astype(np.uint8))
-                img = img.resize((disp_w, disp_h), Image.NEAREST if self.zoom_pct > 1.0 else Image.BILINEAR)
-            else:
-                img = self._raster_crop_view(cw, ch)
-            self._tkimg = ImageTk.PhotoImage(img)
-            canvas.delete("all")
-            canvas.create_image(cw // 2, ch // 2, image=self._tkimg, anchor="center")
-
             x, y, crop_w, crop_h = self._compute_crop(cw, ch)
             fh, fw = self.full_shape
+            disp_w = max(1, int(round(crop_w * self.zoom_pct)))
+            disp_h = max(1, int(round(crop_h * self.zoom_pct)))
+            ox, oy = cw / 2 - disp_w / 2, ch / 2 - disp_h / 2
+            canvas.delete("all")
+            hr = self._hires
+            usable = (not self._show_original and hr is not None
+                      and abs(hr["zoom"] - self.zoom_pct) < 1e-9)
+            covered = usable and (hr["x"] <= x and hr["y"] <= y and hr["x"] + hr["w"] >= x + crop_w
+                                  and hr["y"] + hr["h"] >= y + crop_h)
+            if self._show_original:
+                self._tkimg = ImageTk.PhotoImage(self._original_crop_view(cw, ch))
+                canvas.create_image(cw // 2, ch // 2, image=self._tkimg, anchor="center")
+            elif not covered:
+                # the low-res raster underneath, for whatever the hi-res
+                # image doesn't cover (yet) after a pan, or at a new zoom
+                self._tkimg = ImageTk.PhotoImage(self._raster_crop_view(cw, ch))
+                canvas.create_image(ox, oy, image=self._tkimg, anchor="nw")
+            if usable:
+                if hr["tk"] is None:
+                    hw = max(1, int(round(hr["w"] * self.zoom_pct)))
+                    hh = max(1, int(round(hr["h"] * self.zoom_pct)))
+                    img = Image.fromarray((np.clip(hr["rgb"], 0, 1) * 255).astype(np.uint8))
+                    if img.size != (hw, hh):
+                        img = img.resize((hw, hh), Image.NEAREST if self.zoom_pct > 1.0 else Image.BILINEAR)
+                    hr["tk"] = ImageTk.PhotoImage(img)
+                # placed by offset: panning just moves it (its margin lies
+                # inside the image, beyond the canvas edge)
+                hx = ox + (hr["x"] - x) * disp_w / crop_w
+                hy = oy + (hr["y"] - y) * disp_h / crop_h
+                canvas.create_image(hx, hy, image=hr["tk"], anchor="nw")
+
             self.hbar.set(x / fw, (x + crop_w) / fw)
             self.vbar.set(y / fh, (y + crop_h) / fh)
 
@@ -4913,9 +5800,13 @@ class App:
         scale = min(NAV_MAX_W / pw, NAV_MAX_H / ph)
         thumb_w = max(1, int(round(pw * scale)))
         thumb_h = max(1, int(round(ph * scale)))
-        img = Image.fromarray((np.clip(self._preview_rgb, 0, 1) * 255).astype(np.uint8))
-        img = img.resize((thumb_w, thumb_h), Image.BILINEAR)
-        self._nav_tkimg = ImageTk.PhotoImage(img)
+        hit = self._img_cache.get("nav_tk")
+        if hit is not None and hit[0] is self._preview_rgb and hit[1] == (thumb_w, thumb_h):
+            self._nav_tkimg = hit[2]
+        else:
+            img = self._pil_of(self._preview_rgb, "preview").resize((thumb_w, thumb_h), Image.BILINEAR)
+            self._nav_tkimg = ImageTk.PhotoImage(img)
+            self._img_cache["nav_tk"] = (self._preview_rgb, (thumb_w, thumb_h), self._nav_tkimg)
 
         ox = (NAV_MAX_W - thumb_w) // 2
         oy = (NAV_MAX_H - thumb_h) // 2
@@ -5026,8 +5917,7 @@ class App:
                     self._selected_star_key = None
                     self.loaded = True
                     self._siril_busy = False
-                    self._hires_rgb = None
-                    self._hires_wh = None
+                    self._hires = None
                     self.view_cx, self.view_cy = 0.5, 0.5
                     if size_calibration is not None:
                         self._apply_size_calibration(size_calibration)
@@ -5054,12 +5944,11 @@ class App:
                     if self.zoom_mode == "manual":
                         self._schedule_hires_fetch()
                 elif kind == "hires":
-                    gen, rgb, actual_wh = payload
+                    gen, result = payload
                     self._hires_inflight = False
                     self._busy_end()
-                    if rgb is not None and gen == self._hires_gen:
-                        self._hires_rgb = rgb
-                        self._hires_wh = actual_wh
+                    if result is not None and gen == self._hires_gen:
+                        self._hires = result
                         self._redraw_canvas()
                 elif kind == "spike_preview":
                     gen, layer, key = payload
@@ -5137,9 +6026,25 @@ def _make_worker():
         return FileWorker()
 
 
+def _preload_standalone_deps():
+    """Imports the standalone star finder's heavy dependencies (photutils
+    and the astropy parts it pulls in - ~2s cold) on a background thread
+    as soon as the window starts, so the first Reload doesn't pay for it
+    while the user is still picking a file."""
+    def _work():
+        try:
+            import astropy.stats  # noqa: F401
+            import photutils.detection  # noqa: F401
+        except Exception:
+            pass
+    threading.Thread(target=_work, daemon=True).start()
+
+
 def main():
     _make_dpi_aware()
     worker = _make_worker()
+    if worker.standalone:
+        _preload_standalone_deps()
 
     root = tk.Tk()
     title_suffix = " (standalone)" if worker.standalone else ""

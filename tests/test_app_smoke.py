@@ -356,24 +356,28 @@ class TestMagicWand(AppCase):
         info.assert_called_once()
         self.assertNotIn("FOCAL LENGTH", info.call_args[0][1])
 
-    def test_spike_wand_in_simple_mode_writes_simple_and_stays_simple(self):
+    def test_spike_wand_in_simple_mode_switches_to_per_size_and_writes_both(self):
+        """Only Per size mode can give the natural look (short spikes on the
+        smallest spiked stars, long on the brightest), so the Wand switches
+        to it - and still writes Simple's closest equivalent."""
         a = self._prime_loaded_state()
         a.spike_mode.set("uniform")
         a._on_spike_mode_change()
         tone_before = self._tone_state()
-        tabs_before = [{k: av[k].get() for k in fs._ANCHOR_PARAM_KEYS} for av in a.spike_anchors]
         info = self._press(a._on_spike_magic_wand)
         sw = fs.compute_spike_wand(a._stars, 500.0, a._pristine_full.shape,
-                                   current_rotation=a.spike_rotation.get(), mode="uniform")
-        self.assertEqual(a.spike_mode.get(), "uniform")
+                                   current_rotation=a.spike_rotation.get(), mode="per_size")
+        self.assertEqual(a.spike_mode.get(), "per_size")
+        for av, values in zip(a.spike_anchors, sw["spike_anchors"]):
+            for key, value in values.items():
+                self.assertAlmostEqual(av[key].get(), value, places=3)
         self.assertEqual(a.spike_uniform_min_diam.get(), sw["spike_simple"]["min_diam"])
         for key, value in sw["spike_simple"].items():
             if key != "min_diam":
                 self.assertAlmostEqual(a.spike_uniform[key].get(), value, places=3)
-        self.assertEqual([{k: av[k].get() for k in fs._ANCHOR_PARAM_KEYS} for av in a.spike_anchors],
-                         tabs_before)
         self.assertEqual(self._tone_state(), tone_before)
-        self.assertIn("SPIKES (Simple mode)", info.call_args[0][1])
+        self.assertIn("SPIKES (Per size mode)", info.call_args[0][1])
+        self.assertIn("Switched to Per size mode", info.call_args[0][1])
 
     def test_spike_wand_in_per_size_mode_writes_the_tabs(self):
         a = self._prime_loaded_state()
@@ -400,7 +404,7 @@ class TestMagicWand(AppCase):
         self._press(a._on_spike_magic_wand)
         self.assertEqual((self._tone_state(), self._spike_state()), first)
 
-    def test_loading_an_image_runs_the_spike_wand_in_simple_mode_not_the_tone_wand(self):
+    def test_loading_an_image_runs_the_spike_wand_not_the_tone_wand(self):
         a = self.app
         a.worker.get_focal_length = lambda: 400.0
         a._render_preview = lambda: None
@@ -417,8 +421,10 @@ class TestMagicWand(AppCase):
             a._poll_queue()
         info.assert_not_called()          # no pop-up on open, only on the button
         sw = fs.compute_spike_wand(stars, 400.0, img.shape, current_rotation=a.spike_rotation.get())
-        self.assertEqual(a.spike_mode.get(), "uniform")      # stays in Simple
+        self.assertEqual(a.spike_mode.get(), "per_size")     # the Wand's natural look
         self.assertEqual(a.spike_uniform_min_diam.get(), sw["spike_simple"]["min_diam"])
+        for av, values in zip(a.spike_anchors, sw["spike_anchors"]):
+            self.assertAlmostEqual(av["diam"].get(), values["diam"], places=3)
         self.assertEqual(self._tone_state(), tone_before)
         # and the freshly opened image doesn't count as having unsaved edits
         self.assertEqual(a._saved_sig, a._edit_signature())
