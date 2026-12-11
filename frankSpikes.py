@@ -174,7 +174,7 @@ except ImportError:
     class SirilConnectionError(Exception):
         pass
 
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.6.1"
 PREVIEW_MAX_W = 1600
 HIRES_MARGIN = 0.1    # extra hi-res render around the visible crop, per side (fraction)
 NAV_MAX_W = 210
@@ -1489,6 +1489,128 @@ def sample_star_color(full_rgb, x, y, fwhm):
     return (float(col[0] / m), float(col[1] / m), float(col[2] / m))
 
 
+SOFT_STAR_MAX_ELONG = 1.3
+SOFT_STAR_MIN_RIM_RATIO = 0.3
+SOFT_STAR_MAX_EDGE = 1.66   # same as NONSTELLAR_BRIGHT_STAR_MAX_EDGE
+
+
+def detect_soft_bright_stars(full_rgb, existing_stars, min_contrast=0.2, min_size_mult=2.0,
+                            min_sep=12, max_candidates=1500, downsample_factor=3):
+    """Second supplement, for big, soft, unclipped stars that both main
+    detectors miss: a bright star after stretching/star reduction can be a
+    smooth disc several times a typical star's width (Strega_v7b: FWHM
+    ~9px against a 3.4px median, on nebula), too wide for DAOStarFinder's
+    kernel (it fails the sharpness test) and for findstar's fitting box,
+    and not clipped, so detect_saturated_stars skips it too.
+
+    Candidates are local maxima standing at least `min_contrast` above a
+    star-free background (a morphological opening of a 1/downsample_factor
+    copy), not within min_sep px of a star already found; only those whose
+    measured FWHM is at least min_size_mult x the median of
+    existing_stars are added - smaller ones would get no spike anyway, and
+    are the main detectors' job. Whether each is really a star (not a
+    nebula knot) is left to filter_nonstellar, like every detection.
+    Same conventions and return form as detect_saturated_stars."""
+    if not existing_stars:
+        return []
+    h, w = full_rgb.shape[:2]
+    luma = 0.299 * full_rgb[..., 0] + 0.587 * full_rgb[..., 1] + 0.114 * full_rgb[..., 2]
+    ref_fwhm = float(np.median([s[2] for s in existing_stars]))
+    min_fwhm = min_size_mult * max(ref_fwhm, 1.5)
+
+    ds = max(1, int(downsample_factor))
+    img8 = Image.fromarray((np.clip(luma, 0, 1) * 255).astype(np.uint8)) \
+        .resize((max(1, w // ds), max(1, h // ds)), Image.BOX)
+    small = np.asarray(img8).astype(np.int16)
+    # Star-free background: an opening wide enough to remove a star up to
+    # ~45px across at full res - scipy's (separable, fast) when available,
+    # else PIL's rank filters on a further 2x reduced copy (they cost k^2
+    # per pixel: a 15px kernel at this size alone took ~3.5s).
+    k = 15
+    if _ndimage is not None:
+        opened = _ndimage.grey_opening(small, size=(k, k))
+    else:
+        sw, sh = img8.size
+        coarse = img8.resize((max(1, sw // 2), max(1, sh // 2)), Image.BOX)
+        kc = k // 2 | 1
+        coarse = coarse.filter(ImageFilter.MinFilter(kc)).filter(ImageFilter.MaxFilter(kc))
+        opened = np.asarray(coarse.resize((sw, sh), Image.BILINEAR)).astype(np.int16)
+    maxed = np.asarray(img8.filter(ImageFilter.MaxFilter(5))).astype(np.int16)
+    contrast_map = small - opened
+    mask = (small == maxed) & (contrast_map >= int(round(min_contrast * 255)))
+    ys_s, xs_s = np.nonzero(mask)
+    if ys_s.size == 0:
+        return []
+    # Cheap width pre-check before any per-candidate measuring (most local
+    # maxima on a nebula are narrow texture): a star at least min_fwhm wide
+    # is still above ~half its contrast at min_fwhm/2 from its peak.
+    d = max(1, int(round(min_fwhm / 2.0 / ds)))
+    sh_, sw_ = small.shape
+    rim = np.zeros(ys_s.shape, dtype=np.float64)
+    for dy, dx in ((d, 0), (-d, 0), (0, d), (0, -d)):
+        rim += contrast_map[np.clip(ys_s + dy, 0, sh_ - 1), np.clip(xs_s + dx, 0, sw_ - 1)]
+    rim /= 4.0
+    contrast = contrast_map[ys_s, xs_s]
+    wide = rim >= 0.4 * contrast
+    ys_s, xs_s, contrast = ys_s[wide], xs_s[wide], contrast[wide]
+    if ys_s.size == 0:
+        return []
+    order = np.argsort(-contrast)
+
+    cell = float(max(1, min_sep))
+    min_sep2 = min_sep * min_sep
+    grid = {}
+    for st in existing_stars:
+        grid.setdefault((int(st[0] // cell), int(st[1] // cell)), []).append((st[0], st[1]))
+
+    def _near(px, py):
+        gx, gy = int(px // cell), int(py // cell)
+        for ddx in (-1, 0, 1):
+            for ddy in (-1, 0, 1):
+                for (qx, qy) in grid.get((gx + ddx, gy + ddy), ()):
+                    if (qx - px) ** 2 + (qy - py) ** 2 < min_sep2:
+                        return True
+        return False
+
+    out = []
+    r = ds + 1
+    for idx in order:
+        fy, fx = int(ys_s[idx] * ds + ds // 2), int(xs_s[idx] * ds + ds // 2)
+        y0, y1 = max(0, fy - r), min(h, fy + r + 1)
+        x0, x1 = max(0, fx - r), min(w, fx + r + 1)
+        patch = luma[y0:y1, x0:x1]
+        if patch.size == 0:
+            continue
+        py, px = np.unravel_index(np.argmax(patch), patch.shape)
+        x, y, peak = x0 + px, y0 + py, float(patch[py, px])
+        if _near(x, y):
+            continue
+        grid.setdefault((int(x // cell), int(y // cell)), []).append((x, y))
+        fwhm, amplitude = _measure_bright_star_profile(luma, x, y, peak)
+        if fwhm < min_fwhm:
+            continue
+        # Cheap roundness check first (a nebula clump is lopsided): the
+        # level half a FWHM out, in 8 directions, must be about the same.
+        ang = np.arange(8) * (np.pi / 4.0)
+        px8 = np.clip(np.round(x + 0.5 * fwhm * np.cos(ang)).astype(int), 0, w - 1)
+        py8 = np.clip(np.round(y + 0.5 * fwhm * np.sin(ang)).astype(int), 0, h - 1)
+        rim8 = luma[py8, px8] - (peak - amplitude)
+        if rim8.min() < SOFT_STAR_MIN_RIM_RATIO * rim8.max():
+            continue
+        # Being only a supplement, it takes nothing that doesn't plainly look
+        # like a star: a nebula clump also stands above the opened
+        # background, but it is irregular (elongated or pinched) and has no
+        # star's short steep edge (measure_source_shape's edge ratio).
+        shape = measure_source_shape(luma, x, y, fwhm)
+        if (shape is None or shape["extended"] or shape["n_peaks"] >= 2
+                or shape["elong"] > SOFT_STAR_MAX_ELONG or not _star_edge(shape)):
+            continue
+        out.append((float(x), float(y), fwhm, amplitude))
+        if len(out) >= max_candidates:
+            break
+    return out
+
+
 def _local_plateau_size(luma, x, y, peak, r=3, tol=0.995):
     """How many pixels within radius `r` of (x,y) sit within `tol` of
     `peak` - near 1 for a normal smooth PSF core (a several-pixel-sigma
@@ -1690,6 +1812,15 @@ NONSTELLAR_DOUBLE_WAIST_CORE = 0.55
 # the blob actually measured there is not a star - it would get a spike
 # hundreds of pixels long.
 NONSTELLAR_OVERSIZE_RATIO = 4.0
+# A big, bright, unclipped blob can still be a star: a bright star after
+# stretching/star reduction is often a soft round disc peaking just under
+# white (Strega_v7b: 23-32px, peak 0.92-0.98, axis ratio <= 1.17, edge
+# ratio 1.53-1.62). Round galaxies and nebula knots there were elongated
+# (>= 1.26) and/or had a long tail (edge ratio >= 1.70).
+NONSTELLAR_BRIGHT_STAR_PEAK = 0.90        # of the image's clip level
+NONSTELLAR_BRIGHT_STAR_MAX_ELONG = 1.2
+NONSTELLAR_BRIGHT_STAR_MAX_EDGE = 1.66
+NONSTELLAR_STAR_MAX_EDGE25 = 1.40   # fallback at 25% (stars ~1.28-1.31)
 NONSTELLAR_OVERSIZE_MIN_FWHM = 12.0
 
 
@@ -1859,6 +1990,21 @@ def measure_source_shape(luma, x, y, fwhm, clip_level=1.0, max_window=NONSTELLAR
                 <= NONSTELLAR_DOUBLE_WAIST_CORE):
             n_peaks = 2
 
+    # Edge steepness: the 10%-of-amplitude blob's diameter over the half-
+    # max one. A star (even a big, soft, stretched one) has a short, steep
+    # edge (~1.5-1.6); a galaxy or nebula knot a long faint tail (1.7-2+).
+    # None if the 10% blob runs into the window edge (no measure).
+    low = _grow_region(seed, patch >= bg + 0.1 * amp)
+    low_touch = ((y0 > 0 and low[0, :].any()) or (y1 < h and low[-1, :].any())
+                 or (x0 > 0 and low[:, 0].any()) or (x1 < w and low[:, -1].any()))
+    edge_ratio = None if low_touch else math.sqrt(float(low.sum()) / max(area, 1))
+    # the same at 25% - still measurable on a busy nebula background, where
+    # the 10% blob often runs off into the nebula (stars: ~1.3)
+    mid = _grow_region(seed, patch >= bg + 0.25 * amp)
+    mid_touch = ((y0 > 0 and mid[0, :].any()) or (y1 < h and mid[-1, :].any())
+                 or (x0 > 0 and mid[:, 0].any()) or (x1 < w and mid[:, -1].any()))
+    edge_ratio25 = None if mid_touch else math.sqrt(float(mid.sum()) / max(area, 1))
+
     core_compact = False
     core_diam = 2.0 * math.sqrt(float(core_mask.sum()) / math.pi)
     if core_mask.sum() >= 1:
@@ -1870,8 +2016,29 @@ def measure_source_shape(luma, x, y, fwhm, clip_level=1.0, max_window=NONSTELLAR
     return {"extended": bool(touches), "elong": elong,
             "diam": 2.0 * math.sqrt(area / math.pi), "saturated": saturated,
             "cx": cx, "cy": cy, "n_peaks": n_peaks, "core_compact": bool(core_compact),
-            "core_diam": core_diam,
+            "core_diam": core_diam, "peak": peak, "edge_ratio": edge_ratio,
+            "edge_ratio25": edge_ratio25,
             "mask": comp, "core_mask": core_mask, "x0": x0, "y0": y0}
+
+
+def _star_edge(shape):
+    """A star's short steep edge (see measure_source_shape's edge ratios):
+    judged at 10% of the amplitude where that is measurable, else - on a
+    busy nebula background - at 25%, with a compact core required too."""
+    if shape["edge_ratio"] is not None:
+        return shape["edge_ratio"] <= NONSTELLAR_BRIGHT_STAR_MAX_EDGE
+    return (shape["edge_ratio25"] is not None and shape["core_compact"]
+            and shape["edge_ratio25"] <= NONSTELLAR_STAR_MAX_EDGE25)
+
+
+def _bright_round_star(shape, clip_level):
+    """A big unclipped blob that is still a star (see
+    NONSTELLAR_BRIGHT_STAR_*): round, nearly white at its peak, with a
+    star's short steep edge and a compact core."""
+    return (not shape["extended"] and shape["core_compact"]
+            and shape["elong"] <= NONSTELLAR_BRIGHT_STAR_MAX_ELONG
+            and shape["peak"] >= NONSTELLAR_BRIGHT_STAR_PEAK * clip_level
+            and _star_edge(shape))
 
 
 def _oversized_fit(fwhm, shape, ref_fwhm):
@@ -1956,16 +2123,23 @@ def filter_nonstellar(full_rgb, stars):
         elif shape["elong"] > elong_limit and shape["n_peaks"] < 2:
             stats["elongated"] += 1
         elif (not shape["saturated"] and shape["diam"] > max_unsat_diam
-              and not (shape["core_compact"] and shape["core_diam"] <= max_unsat_diam)):
+              and not (shape["core_compact"] and shape["core_diam"] <= max_unsat_diam)
+              and not _bright_round_star(shape, clip_level)):
             # (a star-sized bright core on top of a big faint blob is a
-            # faint star on nebula, not a galaxy - keep it)
+            # faint star on nebula, not a galaxy - keep it; so is a big,
+            # soft, bright star disc - see _bright_round_star)
             stats["unsaturated"] += 1
         else:
-            if shape["saturated"] and shape["n_peaks"] < 2:
-                # one clipped star: its plateau's centroid beats whichever
-                # plateau pixel a detector happened to pick (not for a
-                # double - that centroid is between the two stars)
-                star = (shape["cx"], shape["cy"]) + tuple(star[2:])
+            if shape["n_peaks"] < 2 and (shape["saturated"]
+                                         or _bright_round_star(shape, clip_level)):
+                # One clipped (or big bright) star: its blob's centroid
+                # beats whichever pixel a detector happened to pick (not
+                # for a double - that centroid is between the two stars),
+                # and its visible size beats the detector's FWHM, which on
+                # a flat-topped/soft profile comes out well under it (and
+                # spike length, and whether it gets one, follow the size).
+                star = ((shape["cx"], shape["cy"], max(float(star[2]), shape["diam"]))
+                        + tuple(star[3:]))
             kept_idx.append((i, star))
     kept_idx.sort(key=lambda t: t[0])   # original order
     return [s for _i, s in kept_idx], stats
@@ -4328,6 +4502,16 @@ class App:
                     f"clipped/flat-topped core, so these were missed regardless of the "
                     f"Minimum diameter slider or the maxstars cap")
                 stars = stars + extra
+            try:
+                soft = detect_soft_bright_stars(full_rgb, stars)
+            except Exception as e:
+                self.worker.log(f"frankSpikes: soft-star supplement failed: {e}")
+                soft = []
+            if soft:
+                self.worker.log(
+                    f"frankSpikes: +{len(soft)} big soft star(s) found directly in the pixel "
+                    f"data - too wide and too smooth for the main star finder")
+                stars = stars + soft
 
             # Galaxies, nebula knots and bright nebula edges out (and one
             # detection per object) BEFORE anything below derives sizes,
