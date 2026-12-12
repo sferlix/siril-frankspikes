@@ -94,6 +94,21 @@ class TestFilterNonstellar(unittest.TestCase):
         self.assertGreater(near[0][2], 20.0)        # ~23px visible diameter, not 18
         self.assertEqual(stats["unsaturated"], 0)
 
+    def test_bright_star_in_a_wide_soft_halo_is_kept(self):
+        """Strega_v10c's yellow star: a compact, nearly white (unclipped)
+        core a bit past the size limit, inside a broad soft glow that fails
+        the steep-edge test - still a star, not a round galaxy."""
+        img = _canvas()
+        field = _field(img)
+        yy, xx = np.mgrid[0:H, 0:W]
+        r = np.hypot(xx - 150, yy - 150)
+        # core ~13px (just past the ~12px limit), peak 0.97, wide glow
+        img += 0.52 * np.exp(-((r / 9.0) ** 8)) + 0.3 * np.exp(-(r / 18.0) ** 2)
+        _gauss(img, 40, 40, 3.0, 2.0)               # a clipped star sets the clip level
+        field.append((40, 40, 8.0, 0.85))
+        kept, stats = fs.filter_nonstellar(_rgb(img), field + [(150, 150, 18.0, 0.8)])
+        self.assertEqual(len(_kept_near(kept, 150, 150, 3.0)), 1)
+
     def test_saturated_star_gets_its_visible_size(self):
         img = _canvas()
         field = _field(img)
@@ -114,6 +129,19 @@ class TestFilterNonstellar(unittest.TestCase):
         self.assertEqual(len(_kept_near(found, 150, 150, 4.0)), 1)
         self.assertEqual(_kept_near(found, 230, 230, 15.0), [])
         self.assertEqual(fs.detect_soft_bright_stars(_rgb(img), []), [])
+
+    def test_soft_star_supplement_finds_a_haloed_star(self):
+        """Strega_v10c: a nearly white compact core in a wide soft glow,
+        which findstar didn't report - the steep-edge test fails on the
+        glow, the white compact core still marks it as a star."""
+        img = _canvas(0.15)
+        field = _field(img)
+        yy, xx = np.mgrid[0:H, 0:W]
+        r = np.hypot(xx - 150, yy - 150)
+        img += 0.6 * np.exp(-((r / 3.5) ** 2)) + 0.3 * np.exp(-(r / 12.0) ** 2)
+        _gauss(img, 40, 40, 3.0, 2.0)               # sets the clip level near 1
+        found = fs.detect_soft_bright_stars(_rgb(img), field)
+        self.assertEqual(len(_kept_near(found, 150, 150, 4.0)), 1)
 
     def test_elongated_galaxy_rejected_with_all_its_detections(self):
         img = _canvas()

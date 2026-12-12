@@ -24,11 +24,11 @@ class TestSpikeTaper(unittest.TestCase):
             return 0.0
         return float(np.sum(col >= threshold_frac * peak))
 
-    def test_width_stays_constant_not_a_tapering_needle(self):
-        """Reference photos (see the analysis of Downloads/esempi) show a
-        spike keeping its width all the way out - even broadening a little
-        (+20-40%) - and fading in brightness instead; the old 8%-at-the-tip
-        taper read as a synthetic needle."""
+    def test_slightly_wider_at_the_base_but_not_a_needle(self):
+        """A ray a touch thicker at the star, narrowing toward the tip - a
+        faint wedge, more natural than constant or tip-widening rays - but
+        still with real width out near the tip (the old 8%-at-the-tip
+        taper read as a synthetic needle)."""
         h = w = 200
         cy, cx = h // 2, 20
         layer = np.zeros((h, w, 3), dtype=np.float32)
@@ -38,8 +38,8 @@ class TestSpikeTaper(unittest.TestCase):
                             rainbow=0.0, saturation=0.0)
         near = self._width_at(layer, cx, cy, int(cx + 0.2 * length_px))
         far = self._width_at(layer, cx, cy, int(cx + 0.85 * length_px))
-        self.assertGreaterEqual(far, near)
-        self.assertLessEqual(far, near * 1.6)
+        self.assertGreater(near, far)
+        self.assertGreaterEqual(far, near * 0.5)
 
     def test_brightness_also_fades_toward_the_tip(self):
         h = w = 200
