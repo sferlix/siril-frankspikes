@@ -76,14 +76,16 @@ class TestSpikeRainbowInRender(unittest.TestCase):
         layer = fs.render_spike_layer((out, out), 0, 0, view, view, stars, self._cfg(rainbow))
         return layer[out // 2]
 
-    def test_period_is_the_same_for_every_star_size(self):
-        """Two stars of different size (so different spike lengths) show
-        their colour segments at the same distances from the star."""
-        small = self._row(15.0, 100.0)
-        big = self._row(25.0, 100.0)
+    def test_period_is_the_same_for_stars_whose_spikes_fit_it(self):
+        """Two stars of different size (so different spike lengths, both up
+        to RAINBOW_SEGMENTS_PER_SPIKE segments long) show their colour
+        segments at the same distances from the star. (A longer spike gets
+        wider segments instead - see test_spike_look_snap.)"""
+        small = self._row(8.0, 100.0)     # 96px spike, 40px spacing
+        big = self._row(10.0, 100.0)      # 120px = 3 segments
         # compare hue in the region both cover, well inside both spikes
         checked = 0
-        for x in range(60, 150, 3):
+        for x in range(50, 112, 2):
             hs, ss = _hue_sat(small[x])
             hb, sb = _hue_sat(big[x])
             if ss > 0.15 and sb > 0.15:

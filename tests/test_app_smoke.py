@@ -430,5 +430,102 @@ class TestMagicWand(AppCase):
         self.assertEqual(a._saved_sig, a._edit_signature())
 
 
+class TestHandSpikeUsesTheSetValues(AppCase):
+    """Shift+Click on a star given a spike by hand shows (and it renders
+    with) the values set for the other stars, not a faded size-ramp look."""
+
+    def _select_manual(self, fwhm):
+        a = self.app
+        a._stars = [(40.0, 30.0, 20.0, 1.0, (1.0, 1.0, 1.0))]
+        a._spike_manual = [(1, 80.0, 60.0, fwhm, 1.0, (1.0, 1.0, 1.0))]
+        a._select_star(("manual", 1))
+        return {k: a.spike_star[k].get() for k in fs._ANCHOR_PARAM_KEYS}
+
+    def test_simple_mode_shows_the_simple_sliders(self):
+        a = self.app
+        a.spike_mode.set("uniform")
+        a.spike_uniform["intensity"].set(110.0)
+        a.spike_uniform["rainbow"].set(60.0)
+        shown = self._select_manual(4.0)
+        for k in fs._ANCHOR_PARAM_KEYS:
+            self.assertAlmostEqual(shown[k], a.spike_uniform[k].get(), places=3, msg=k)
+
+    def test_per_size_mode_shows_the_small_tab(self):
+        a = self.app
+        a.spike_mode.set("per_size")
+        small = min(a.spike_anchors, key=lambda av: av["diam"].get())
+        shown = self._select_manual(1.0)
+        for k in fs._ANCHOR_PARAM_KEYS:
+            self.assertAlmostEqual(shown[k], small[k].get(), places=3, msg=k)
+
+
+class TestNextStarGetsThePreviousLook(AppCase):
+    """A look set by hand on one star carries over to the next star
+    selected (Shift+Click) or spiked (Ctrl+Click)."""
+
+    def setUp(self):
+        super().setUp()
+        a = self.app
+        a._schedule_spike_preview = lambda: None
+        a._stars = [(40.0, 30.0, 12.0, 1.0, (1.0, 1.0, 1.0)),
+                    (90.0, 70.0, 14.0, 1.0, (1.0, 1.0, 1.0))]
+        a._select_star(("auto", 0))
+        a.spike_star["rainbow"].set(77.0)
+        a.spike_star["length"].set(5.5)
+        a._on_star_slider_change()
+
+    def test_shift_click_next_star_inherits(self):
+        a = self.app
+        a._select_star(("auto", 1))
+        self.assertAlmostEqual(a.spike_star["rainbow"].get(), 77.0, places=3)
+        self.assertAlmostEqual(a._spike_star_overrides[("auto", 1)]["length"], 5.5, places=3)
+
+    def test_ctrl_click_new_spike_inherits(self):
+        a = self.app
+        a._spike_manual.append((7, 150.0, 120.0, 10.0, 1.0, (1.0, 1.0, 1.0)))
+        self.assertTrue(a._inherit_star_look(("manual", 7)))
+        self.assertAlmostEqual(a._spike_star_overrides[("manual", 7)]["rainbow"], 77.0, places=3)
+
+    def test_a_star_with_its_own_look_keeps_it(self):
+        a = self.app
+        a._spike_star_overrides[("auto", 1)] = dict(a._spike_star_overrides[("auto", 0)], rainbow=10.0)
+        a._select_star(("auto", 1))
+        self.assertAlmostEqual(a.spike_star["rainbow"].get(), 10.0, places=3)
+
+    def test_reset_stops_the_carry_over(self):
+        a = self.app
+        a._reset_selected_star_override()
+        a._select_star(("auto", 1))
+        self.assertNotIn(("auto", 1), a._spike_star_overrides)
+
+
+class TestFaintRampSpikeCountsAsNotShowing(AppCase):
+    """Simple mode, a star just over the Minimum diameter: its ramp spike
+    is next to invisible, so Ctrl+Click must turn a proper spike ON, not
+    switch the invisible one off; and a look given to a switched-off star
+    switches it back on."""
+
+    def setUp(self):
+        super().setUp()
+        a = self.app
+        a._schedule_spike_preview = lambda: None
+        a.spike_mode.set("uniform")
+        a.spike_uniform_min_diam.set(7.0)
+        a._stars = [(40.0, 30.0, 9.6, 1.0, (1.0, 1.0, 1.0)),
+                    (90.0, 70.0, 40.0, 1.0, (1.0, 1.0, 1.0))]
+
+    def test_faint_ramp_spike_is_not_showing(self):
+        self.assertFalse(self.app._auto_spike_visible(0))
+        self.assertTrue(self.app._auto_spike_visible(1))
+
+    def test_a_look_switches_a_disabled_star_back_on(self):
+        a = self.app
+        a._spike_disabled.add(0)
+        a._last_star_look = {k: 50.0 for k in fs._ANCHOR_PARAM_KEYS}
+        a._select_star(("auto", 0))
+        self.assertNotIn(0, a._spike_disabled)
+        self.assertIn(("auto", 0), a._spike_star_overrides)
+
+
 if __name__ == "__main__":
     unittest.main()

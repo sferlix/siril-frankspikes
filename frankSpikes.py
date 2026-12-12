@@ -174,7 +174,7 @@ except ImportError:
     class SirilConnectionError(Exception):
         pass
 
-APP_VERSION = "2.6.1"
+APP_VERSION = "2.6.9"
 PREVIEW_MAX_W = 1600
 HIRES_MARGIN = 0.1    # extra hi-res render around the visible crop, per side (fraction)
 NAV_MAX_W = 210
@@ -678,6 +678,28 @@ def _blur_layer_rgb(layer, radius):
     return np.asarray(blurred).astype(np.float32) / 255.0
 
 
+# Sharpness above 100: an unsharp mask on the spike layer (radius in
+# full-res px, so it looks the same at every zoom), up to this amount at
+# SPIKE_SHARPNESS_MAX - rays get a brighter, narrower core and crisper
+# edges; the negative side lobes are clipped away (the layer only adds
+# light), so no dark halo appears around them.
+SPIKE_SHARPNESS_MAX = 200.0
+SPIKE_SHARPEN_RADIUS = 1.2
+SPIKE_SHARPEN_AMOUNT = 2.5
+
+
+def _sharpen_layer_rgb(layer, sharpness, scale):
+    k = (min(sharpness, SPIKE_SHARPNESS_MAX) - 100.0) / (SPIKE_SHARPNESS_MAX - 100.0)
+    radius = max(0.6, SPIKE_SHARPEN_RADIUS * scale)
+    if k <= 0:
+        return layer
+    if _ndimage is not None:
+        blurred = _ndimage.gaussian_filter(layer, sigma=(radius, radius, 0))
+    else:
+        blurred = _blur_layer_rgb(layer, radius)
+    return np.clip(layer + SPIKE_SHARPEN_AMOUNT * k * (layer - blurred), 0.0, 1.0)
+
+
 def format_error(e):
     """Error message with debug-useful details (errno/winerror on Windows)
     instead of plain str(e), which for OSError can hide key information."""
@@ -1002,13 +1024,19 @@ MAGIC_WAND_SIMPLE_SPIKED_FRACTION = 0.12
 # intensity per Per size tab, the rest shared. Real spikes: a few % of the
 # stars, 2.5x (smallest spiked) to 4.5x (brightest) their diameter, thin,
 # no sunburst rays or ring, unblurred.
-WAND_LOOK_SMALL = {"length": 2.5, "intensity": 35.0, "rainbow": 15.0, "soft_flare": 5.0}
+WAND_LOOK_SMALL = {"length": 2.5, "intensity": 35.0, "rainbow": 30.0, "soft_flare": 5.0}
 WAND_LOOK_MEDIUM = {"length": 3.0, "intensity": 100.0}
 WAND_LOOK_LARGE = {"length": 4.5, "intensity": 130.0}
 WAND_LOOK_SIMPLE = {"length": 4.0, "intensity": 120.0}   # Simple ramps up to this at 4x the minimum
-WAND_LOOK_COMMON = {"rainbow": 25.0, "saturation": 65.0, "soft_flare": 10.0, "flare_reach": 35.0,
+WAND_LOOK_COMMON = {"rainbow": 60.0, "saturation": 65.0, "soft_flare": 10.0, "flare_reach": 35.0,
                     "flare_rays": 0.0, "ring_flare": 0.0, "flare_saturation": 75.0}
 WAND_GLOBALS = {"sharpness": 100.0, "variation": 15.0, "twinkle": 8.0}
+# Rainbow segment spacing the Wand sets: a fraction of a Medium star's
+# spike length, so its spike shows ~3 coloured segments instead of ending
+# before the first one (the shorter, natural spikes of 2.6.0 mostly did at
+# the old fixed 40px), clamped to a physically plausible range.
+WAND_RAINBOW_PERIOD_FRAC = 0.35
+WAND_RAINBOW_PERIOD_MIN, WAND_RAINBOW_PERIOD_MAX = 12.0, 40.0
 # spike width ~ a third of a typical (median) star's FWHM
 WAND_THICKNESS_PER_FWHM = 0.31
 WAND_THICKNESS_MIN, WAND_THICKNESS_MAX = 0.5, 2.4
@@ -1101,6 +1129,9 @@ def magic_wand_spikes(focal_mm, stars, current_rotation):
         anchors.append(out)
     if stars:   # counted against the final (rounded) cutoff the renderer will use
         n_spiked = int(np.count_nonzero(fwhm >= anchors[0]["diam"]))
+    globals_["rainbow_period"] = round(float(np.clip(
+        WAND_RAINBOW_PERIOD_FRAC * anchors[1]["diam"] * anchors[1]["length"],
+        WAND_RAINBOW_PERIOD_MIN, WAND_RAINBOW_PERIOD_MAX)))
 
     # Simple mode: one slider set with the full look, and a Minimum
     # diameter that is both the cutoff and where the ramp to that look
@@ -1224,7 +1255,8 @@ def compute_spike_wand(stars, focal_mm, image_shape, current_rotation=30.0, mode
                  f"Flare rays {look['flare_rays']:.0f}, Ring flare {look['ring_flare']:.0f} "
                  f"(the look of real diffraction spikes)")
     lines.append(f"- Sharpness {spike_globals['sharpness']:.0f}, Variation {spike_globals['variation']:.0f}, "
-                 f"Twinkle {spike_globals['twinkle']:.0f}, Rotation {spike_globals['rotation']:.0f}")
+                 f"Twinkle {spike_globals['twinkle']:.0f}, Rotation {spike_globals['rotation']:.0f}, "
+                 f"Rainbow segment spacing {spike_globals['rainbow_period']:.0f}px")
     if info["clamped"] and mode == "per_size":
         lines.append("- Limited by the tab's slider range: " + ", ".join(info["clamped"]))
     return {"spike_globals": spike_globals, "spike_anchors": anchors, "spike_simple": simple,
@@ -1452,6 +1484,80 @@ def refine_star_position(full_rgb, x, y, fwhm, max_shift_frac=0.3):
     return rx, ry
 
 
+def snap_to_star(full_rgb, x, y, search_r):
+    """Where a star clicked at (x, y) really is: (cx, cy, fwhm) of the
+    brightest star-like peak within search_r px of the click, centred on
+    its blob (the flux-weighted centroid of the half-max blob, or of the
+    clipped plateau for a saturated star - what the eye sees as its
+    centre), or None if nothing there stands out of the local background
+    (then the click point itself is kept). A click is only as precise as a
+    screen pixel - many image px at Fit zoom - and rarely lands on a star's
+    exact centre, so a manual spike placed exactly at the click looked off
+    centre."""
+    h, w = full_rgb.shape[:2]
+    r = int(max(2, round(search_r)))
+    xi, yi = int(round(x)), int(round(y))
+    x0, x1 = max(0, xi - r), min(w, xi + r + 1)
+    y0, y1 = max(0, yi - r), min(h, yi + r + 1)
+    if x1 - x0 < 3 or y1 - y0 < 3:
+        return None
+    # a wider window for the background and the noise, so a star filling
+    # the whole search window still stands out of it
+    R = max(2 * r + 4, 48)
+    bx0, bx1 = max(0, xi - R), min(w, xi + R + 1)
+    by0, by1 = max(0, yi - R), min(h, yi + R + 1)
+    big = full_rgb[by0:by1, bx0:bx1]
+    luma_big = 0.299 * big[..., 0] + 0.587 * big[..., 1] + 0.114 * big[..., 2]
+    bg = float(np.percentile(luma_big, 25))
+    # pixel noise from the high-pass residual, so a nebula's own large-
+    # scale brightness swings don't count as noise
+    padb = np.pad(luma_big, 1, mode="edge")
+    smb = sum(padb[dy:dy + luma_big.shape[0], dx:dx + luma_big.shape[1]]
+              for dy in range(3) for dx in range(3)) / 9.0
+    resid = luma_big - smb
+    noise = float(np.median(np.abs(resid - np.median(resid)))) * 1.4826 * 1.12
+    patch = luma_big[y0 - by0:y1 - by0, x0 - bx0:x1 - bx0]
+    # 3x3 mean, so one hot pixel doesn't win over the star
+    sm = smb[y0 - by0:y1 - by0, x0 - bx0:x1 - bx0]
+    # nearest bright thing wins over a slightly brighter one further away
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    dist = np.hypot(xx - x, yy - y)
+    score = (sm - bg) * (1.0 - 0.5 * dist / max(r, 1))
+    py, px = np.unravel_index(int(np.argmax(score)), patch.shape)
+    peak = float(patch[py, px])
+    if peak - bg < max(5.0 * noise, 0.02):
+        return None
+    full_luma = 0.299 * full_rgb[..., 0] + 0.587 * full_rgb[..., 1] + 0.114 * full_rgb[..., 2] \
+        if (bx1 - bx0) * (by1 - by0) >= h * w else None
+    sx, sy = x0 + px, y0 + py
+    # measure on a local crop (measure_source_shape needs luma around it)
+    M = 3 * r + 64
+    mx0, mx1 = max(0, sx - M), min(w, sx + M + 1)
+    my0, my1 = max(0, sy - M), min(h, sy + M + 1)
+    sub = full_rgb[my0:my1, mx0:mx1]
+    luma = full_luma[my0:my1, mx0:mx1] if full_luma is not None else \
+        0.299 * sub[..., 0] + 0.587 * sub[..., 1] + 0.114 * sub[..., 2]
+    fwhm, _amp = _measure_bright_star_profile(luma, sx - mx0, sy - my0, peak,
+                                              r=int(min(60, max(10, 2 * r))))
+    shape = measure_source_shape(luma, sx - mx0, sy - my0, fwhm, clip_level=float(luma.max()))
+    if shape is None:
+        return float(sx), float(sy), fwhm
+    if shape["saturated"]:
+        # the clipped plateau's own centre: the blob's centroid can be
+        # pulled by a neighbour or nebula sharing its half-max level
+        cm = shape["core_mask"]
+        cyy, cxx = np.nonzero(cm)
+        cx = shape["x0"] + float(cxx.mean())
+        cy = shape["y0"] + float(cyy.mean())
+    else:
+        cx, cy = shape["cx"], shape["cy"]
+    cx, cy = cx + mx0, cy + my0
+    if math.hypot(cx - sx, cy - sy) > max(3.0, fwhm):
+        # the blob ran off into something bigger (nebula): trust the peak
+        cx, cy = float(sx), float(sy)
+    return float(cx), float(cy), max(fwhm, shape["diam"] if shape["n_peaks"] < 2 else fwhm)
+
+
 def sample_star_color(full_rgb, x, y, fwhm):
     """The star's own colour, normalized so its brightest channel is 1.0 (a
     pure hue/colour direction - actual brightness is handled separately by
@@ -1490,6 +1596,7 @@ def sample_star_color(full_rgb, x, y, fwhm):
 
 
 SOFT_STAR_MAX_ELONG = 1.3
+SOFT_HALO_STAR_MAX_ELONG = 1.5
 SOFT_STAR_MIN_RIM_RATIO = 0.3
 SOFT_STAR_MAX_EDGE = 1.66   # same as NONSTELLAR_BRIGHT_STAR_MAX_EDGE
 
@@ -1517,6 +1624,7 @@ def detect_soft_bright_stars(full_rgb, existing_stars, min_contrast=0.2, min_siz
     luma = 0.299 * full_rgb[..., 0] + 0.587 * full_rgb[..., 1] + 0.114 * full_rgb[..., 2]
     ref_fwhm = float(np.median([s[2] for s in existing_stars]))
     min_fwhm = min_size_mult * max(ref_fwhm, 1.5)
+    clip_level = float(luma.max())
 
     ds = max(1, int(downsample_factor))
     img8 = Image.fromarray((np.clip(luma, 0, 1) * 255).astype(np.uint8)) \
@@ -1601,9 +1709,18 @@ def detect_soft_bright_stars(full_rgb, existing_stars, min_contrast=0.2, min_siz
         # like a star: a nebula clump also stands above the opened
         # background, but it is irregular (elongated or pinched) and has no
         # star's short steep edge (measure_source_shape's edge ratio).
-        shape = measure_source_shape(luma, x, y, fwhm)
-        if (shape is None or shape["extended"] or shape["n_peaks"] >= 2
-                or shape["elong"] > SOFT_STAR_MAX_ELONG or not _star_edge(shape)):
+        shape = measure_source_shape(luma, x, y, fwhm, clip_level=clip_level)
+        if shape is None or shape["extended"] or shape["n_peaks"] >= 2:
+            continue
+        # A star's steep edge - or, for a star wrapped in a wide soft halo
+        # (whose edge is long by nature), a nearly white, compact, round
+        # core: Strega_v10c had a dozen such stars, 10-17px across, that
+        # findstar didn't report at all. Its halo can run into nebula and
+        # look lopsided, so for those the core's roundness (core_compact)
+        # counts, with only a looser limit on the whole blob.
+        haloed = (shape["core_compact"] and shape["elong"] <= SOFT_HALO_STAR_MAX_ELONG
+                  and shape["peak"] >= NONSTELLAR_HALO_STAR_PEAK * clip_level)
+        if not (haloed or (shape["elong"] <= SOFT_STAR_MAX_ELONG and _star_edge(shape))):
             continue
         out.append((float(x), float(y), fwhm, amplitude))
         if len(out) >= max_candidates:
@@ -2016,7 +2133,7 @@ def measure_source_shape(luma, x, y, fwhm, clip_level=1.0, max_window=NONSTELLAR
     return {"extended": bool(touches), "elong": elong,
             "diam": 2.0 * math.sqrt(area / math.pi), "saturated": saturated,
             "cx": cx, "cy": cy, "n_peaks": n_peaks, "core_compact": bool(core_compact),
-            "core_diam": core_diam, "peak": peak, "edge_ratio": edge_ratio,
+            "core_diam": core_diam, "peak": peak, "bg": bg, "amp": amp, "edge_ratio": edge_ratio,
             "edge_ratio25": edge_ratio25,
             "mask": comp, "core_mask": core_mask, "x0": x0, "y0": y0}
 
@@ -2031,6 +2148,25 @@ def _star_edge(shape):
             and shape["edge_ratio25"] <= NONSTELLAR_STAR_MAX_EDGE25)
 
 
+def _drop_coincident(kept_idx, stats):
+    """Kept stars that ended up on the same spot (two detections of one
+    star both re-centred onto its blob): only the biggest stays, so no
+    star gets two overlapping spike sets."""
+    order = sorted(range(len(kept_idx)), key=lambda k: -float(kept_idx[k][1][2]))
+    taken, drop = [], set()
+    for k in order:
+        x, y, f = kept_idx[k][1][0], kept_idx[k][1][1], float(kept_idx[k][1][2])
+        for (tx, ty, tf) in taken:
+            if math.hypot(x - tx, y - ty) <= max(2.5, 0.3 * min(f, tf)):
+                drop.add(k)
+                break
+        else:
+            taken.append((x, y, f))
+    if drop:
+        stats["merged"] += len(drop)
+    return [s for k, (_i, s) in enumerate(kept_idx) if k not in drop]
+
+
 def _bright_round_star(shape, clip_level):
     """A big unclipped blob that is still a star (see
     NONSTELLAR_BRIGHT_STAR_*): round, nearly white at its peak, with a
@@ -2039,6 +2175,24 @@ def _bright_round_star(shape, clip_level):
             and shape["elong"] <= NONSTELLAR_BRIGHT_STAR_MAX_ELONG
             and shape["peak"] >= NONSTELLAR_BRIGHT_STAR_PEAK * clip_level
             and _star_edge(shape))
+
+
+# A bright star wrapped in a wide soft halo (Strega_v10c: a yellow star
+# peaking at 0.993, its compact core just past the size limit, inside a
+# broad orange glow that fails the steep-edge test): round, nearly white,
+# with a compact core at most this much over the unsaturated-size limit.
+# The nebula knot it must stay apart from was more elongated (>= 1.26) and
+# its core bigger (>= 1.32x).
+NONSTELLAR_HALO_STAR_PEAK = 0.95
+NONSTELLAR_HALO_STAR_MAX_ELONG = 1.2
+NONSTELLAR_HALO_STAR_MAX_CORE = 1.2
+
+
+def _haloed_star(shape, clip_level, max_unsat_diam):
+    return (not shape["extended"] and shape["core_compact"]
+            and shape["elong"] <= NONSTELLAR_HALO_STAR_MAX_ELONG
+            and shape["peak"] >= NONSTELLAR_HALO_STAR_PEAK * clip_level
+            and shape["core_diam"] <= NONSTELLAR_HALO_STAR_MAX_CORE * max_unsat_diam)
 
 
 def _oversized_fit(fwhm, shape, ref_fwhm):
@@ -2124,14 +2278,16 @@ def filter_nonstellar(full_rgb, stars):
             stats["elongated"] += 1
         elif (not shape["saturated"] and shape["diam"] > max_unsat_diam
               and not (shape["core_compact"] and shape["core_diam"] <= max_unsat_diam)
-              and not _bright_round_star(shape, clip_level)):
+              and not _bright_round_star(shape, clip_level)
+              and not _haloed_star(shape, clip_level, max_unsat_diam)):
             # (a star-sized bright core on top of a big faint blob is a
             # faint star on nebula, not a galaxy - keep it; so is a big,
             # soft, bright star disc - see _bright_round_star)
             stats["unsaturated"] += 1
         else:
             if shape["n_peaks"] < 2 and (shape["saturated"]
-                                         or _bright_round_star(shape, clip_level)):
+                                         or _bright_round_star(shape, clip_level)
+                                         or _haloed_star(shape, clip_level, max_unsat_diam)):
                 # One clipped (or big bright) star: its blob's centroid
                 # beats whichever pixel a detector happened to pick (not
                 # for a double - that centroid is between the two stars),
@@ -2142,7 +2298,8 @@ def filter_nonstellar(full_rgb, stars):
                         + tuple(star[3:]))
             kept_idx.append((i, star))
     kept_idx.sort(key=lambda t: t[0])   # original order
-    return [s for _i, s in kept_idx], stats
+    kept = _drop_coincident(kept_idx, stats)
+    return kept, stats
 
 
 # ---------------------------------------------------------------------------
@@ -2536,6 +2693,15 @@ DIFFR_NULL_FLOOR = 0.3
 # How many orders stay distinctly coloured before blurring back to
 # neutral (reference photos: 2-3).
 DIFFR_ORDERS = 2.5
+# Gain on the rainbow's hue (see _diffraction_mult) - module-level so it
+# can be tuned.
+DIFFR_HUE_GAIN = 3.0
+# Most coloured segments along one spike (see the rainbow note in
+# render_spike_layer): longer spikes get wider segments, not more of them.
+RAINBOW_SEGMENTS_PER_SPIKE = 3.0
+# Fewest, on a short spike: the spacing never exceeds the spike length /
+# this, so a small star's spike shows its colours too.
+RAINBOW_MIN_SEGMENTS = 2.0
 
 
 def _diffraction_mult(dist_px, period_px, amount, saturation):
@@ -2565,7 +2731,10 @@ def _diffraction_mult(dist_px, period_px, amount, saturation):
     rgb = 1.0 + a * (rgb - 1.0)
     lum = rgb.mean(axis=-1, keepdims=True)
     sat = min(1.0, max(0.0, saturation / 100.0))
-    rgb = lum + (rgb - lum) * sat
+    # Summed over the spectrum the hue swings are small (+-15-25%) and the
+    # spike's core is near white once screen-blended on a bright star, so
+    # they need boosting to read as the coloured segments real photos show.
+    rgb = np.maximum(lum + (rgb - lum) * (sat * DIFFR_HUE_GAIN), 0.0)
     return rgb[..., 0], rgb[..., 1], rgb[..., 2]
 
 
@@ -2608,10 +2777,14 @@ def _soft_knee(x, knee=0.75):
 SPIKE_FALLOFF_EXP = 1.0
 SPIKE_FALLOFF_R0_FRAC = 0.2
 SPIKE_TIP_FADE_START = 0.55
-# Width along the spike: real spikes don't taper to a point - they keep
-# their width, even broadening slightly (reference photos: +20-40% at the
-# tip), and just fade out.
-SPIKE_WIDTH_GROWTH = 0.3
+# Width along the spike, as a multiple of Thickness: slightly wider at the
+# star and narrowing linearly to the tip - a faint wedge, not a point
+# (2.3.0-2.6.2 widened toward the tip instead, measured on reference
+# photos, but a ray that is a touch thicker at its base reads as more
+# natural). The average over the length stays ~1.15x, as before, so a
+# given Thickness looks about as heavy as it did.
+SPIKE_WIDTH_BASE = 1.5
+SPIKE_WIDTH_TIP = 0.8
 # Along-spike brightness fluctuation amplitude (see _spike_flicker).
 SPIKE_FLICKER = 0.2
 
@@ -2630,7 +2803,7 @@ def _add_spike_ray(layer, cx, cy, angle_deg, length_px, thickness_px, peak,
     if length_px < 1.0 or peak <= 0:
         return
     h, w, _ = layer.shape
-    pad = thickness_px * (1.0 + SPIKE_WIDTH_GROWTH) * 3.0 + 1.0
+    pad = thickness_px * max(SPIKE_WIDTH_BASE, SPIKE_WIDTH_TIP) * 3.0 + 1.0
     x0 = int(max(0, np.floor(cx - length_px - pad)))
     x1 = int(min(w, np.ceil(cx + length_px + pad)))
     y0 = int(max(0, np.floor(cy - length_px - pad)))
@@ -2647,7 +2820,7 @@ def _add_spike_ray(layer, cx, cy, angle_deg, length_px, thickness_px, peak,
     perp = np.abs(-dx * dir_y + dy * dir_x)
 
     t = np.clip(along / max(length_px, 1e-6), 0.0, 1.0)
-    local_thickness = thickness_px * (1.0 + SPIKE_WIDTH_GROWTH * t)
+    local_thickness = thickness_px * (SPIKE_WIDTH_BASE + (SPIKE_WIDTH_TIP - SPIKE_WIDTH_BASE) * t)
     perp_falloff = np.exp(-(perp ** 2) / (2.0 * np.maximum(local_thickness, 0.02) ** 2))
     r0 = max(SPIKE_FALLOFF_R0_FRAC * length_px, 1e-3)
     envelope = (1.0 + np.maximum(along, 0.0) / r0) ** -SPIKE_FALLOFF_EXP
@@ -2903,6 +3076,11 @@ def _add_ring_flare(layer, cx, cy, ring_radius_px, ring_width_px, peak,
 # 0 at the minimum diameter collapsed mid-size stars' flares into their
 # own core. Their fallback values when a dict doesn't have them:
 _SPIKE_GEOMETRY_KEYS = ("flare_reach", "ring_diam")
+# Below this Intensity a star's size-based spike counts as not showing,
+# for Ctrl+Click (see App._auto_spike_visible).
+SPIKE_VISIBLE_INTENSITY = 30.0
+# Simple mode's keys that don't fade with star size (see _uniform_anchors).
+_SPIKE_UNIFORM_KEPT_KEYS = _SPIKE_GEOMETRY_KEYS + ("rainbow", "saturation")
 SPIKE_FLARE_REACH_DEFAULT = 45.0   # % of the spike length
 SPIKE_RING_DIAM_DEFAULT = 1.6      # x star diameter - just past the star's edge
 # Colour purity, not strength: how much of the star's own colour the rays
@@ -2978,12 +3156,43 @@ def _star_jitter_pair(x, y):
     return a, b
 
 
-def _star_look(fwhm, forced, override, anchors_sorted, twinkle):
+def _forced_spike_size(anchors_sorted):
+    """The size a star the user gave a spike by hand (Ctrl+Click: a forced
+    star below the cutoff, or a manual one) is drawn at when it is smaller:
+    the cutoff diameter, so its rays are as long as the smallest regularly
+    spiked star's instead of a stub scaled to its own tiny size."""
+    return anchors_sorted[0]["diam"]
+
+
+def _effective_spike_fwhm(fwhm, forced, override, anchors_sorted):
+    """The size a star's spike is drawn at (look AND geometry): its own,
+    except for a hand-given spike, which never goes below
+    _forced_spike_size (also once the user tunes its look by hand - the
+    first slider touch must not shrink it back to its own tiny size)."""
+    if forced:
+        return max(fwhm, _forced_spike_size(anchors_sorted))
+    return fwhm
+
+
+def _hand_spike_look(fwhm, anchors_sorted, hand_look=None):
+    """The look of a spike the user gave a star by hand (forced or manual,
+    no per-star look of its own): the values set for the other stars -
+    in Simple mode exactly the dialled-in sliders (`hand_look`, see
+    _spike_config), not the faded start of the size ramp; in Per size mode
+    the look of its size class (the Small tab's values when smaller)."""
+    if hand_look is not None:
+        return dict(hand_look)
+    return _interp_anchor_params(anchors_sorted, max(fwhm, anchors_sorted[0]["diam"]))
+
+
+def _star_look(fwhm, forced, override, anchors_sorted, twinkle, hand_look=None):
     """The look parameters one star renders with (see render_spike_layer),
     or None when it gets nothing at all."""
     min_diameter = anchors_sorted[0]["diam"]
     if override is not None:
         return override
+    if forced:
+        return _hand_spike_look(fwhm, anchors_sorted, hand_look)
     if fwhm < min_diameter and not forced:
         if twinkle <= 0:
             return None
@@ -2993,9 +3202,6 @@ def _star_look(fwhm, forced, override, anchors_sorted, twinkle):
                 "flare_reach": SPIKE_FLARE_REACH_DEFAULT, "flare_rays": 0.0, "ring_flare": 0.0,
                 "ring_diam": SPIKE_RING_DIAM_DEFAULT, "flare_saturation": 0.0,
                 "rainbow": 0.0, "saturation": 100.0}
-    # Forced stars smaller than the smallest anchor use that anchor's look
-    # exactly (clamped), never an extrapolation past it - only the actual
-    # ray/flare geometry still scales with the star's real (smaller) fwhm.
     return _interp_anchor_params(anchors_sorted, max(fwhm, min_diameter))
 
 
@@ -3018,7 +3224,8 @@ def spike_ray_hit(stars, cfg, fx, fy, tol_px):
     best, best_d = None, None
     for idx, (x, y, fwhm, _amp, _color, forced, override) in enumerate(stars):
         dx, dy = fx - x, fy - y
-        p = _star_look(fwhm, forced, override, anchors_sorted, twinkle)
+        fwhm = _effective_spike_fwhm(fwhm, forced, override, anchors_sorted)
+        p = _star_look(fwhm, forced, override, anchors_sorted, twinkle, cfg.get("hand_look"))
         if p is None or p["intensity"] <= 0:
             continue
         jx, _jr = _star_jitter_pair(x, y)
@@ -3056,7 +3263,7 @@ def render_spike_layer(out_shape, view_x0, view_y0, view_w, view_h, stars, cfg):
     cfg is a dict (see App._spike_config): "anchors" is the size-anchor
     dicts (each with "diam" plus the keys in _ANCHOR_PARAM_KEYS) that get
     interpolated per star by _interp_anchor_params; "rays", "rotation",
-    "hue" and "sharpness" (0-100, default 100 = untouched - softens the
+    "hue" and "sharpness" (0-200, default 100 = untouched; above it sharpens, below it softens the
     whole effect for long focal lengths/average seeing) apply globally;
     "variation" (0-100) drives the per-star length jitter (not rotation -
     see the note above the jitter/angles computation below)."""
@@ -3090,7 +3297,8 @@ def render_spike_layer(out_shape, view_x0, view_y0, view_w, view_h, stars, cfg):
     max_amp = max((a for (_, _, _, a, _c, _f, _o) in stars), default=1.0) or 1.0
 
     for (x, y, fwhm, amp, color, forced, override) in stars:
-        p = _star_look(fwhm, forced, override, anchors_sorted, twinkle)
+        fwhm = _effective_spike_fwhm(fwhm, forced, override, anchors_sorted)
+        p = _star_look(fwhm, forced, override, anchors_sorted, twinkle, cfg.get("hand_look"))
         if p is None:
             continue
 
@@ -3133,10 +3341,24 @@ def render_spike_layer(out_shape, view_x0, view_y0, view_w, view_h, stars, cfg):
                 # is what makes Fit, 100% zoom and the final Process match.
                 th_px = max(0.05, p["thickness"] * scale)
                 peak = (p["intensity"] / 100.0) * rel_amp
+                # The colours fade back to neutral after a few segments
+                # (DIFFR_ORDERS), so on a long spike - the biggest stars'
+                # - a fixed spacing left the rainbow in a short stretch
+                # near the star, under its glare, and the rest of the ray
+                # white: Diffraction rainbow 94 there showed less than 50
+                # on a Medium star. Long spikes get proportionally wider
+                # segments instead, so every spike shows its colours over
+                # most of its length.
+                # And the other way round: a short spike - a small star's -
+                # with a spacing wider than half of it shows barely one
+                # segment, mostly the near-white main lobe, so it gets
+                # narrower ones (at least RAINBOW_MIN_SEGMENTS).
+                star_period_px = min(max(rainbow_period_px, ray_len_px / RAINBOW_SEGMENTS_PER_SPIKE),
+                                     ray_len_px / RAINBOW_MIN_SEGMENTS)
                 for i, ang in enumerate(angles):
                     _add_spike_ray(layer, cx, cy, ang, ray_len_px, th_px, peak,
                                     star_color, p["rainbow"], p["saturation"],
-                                    period_px=rainbow_period_px, px_scale=scale,
+                                    period_px=star_period_px, px_scale=scale,
                                     flicker_seed=(x * 7.13 + y * 3.71 + i * 101.0) % 10007.0,
                                     flicker=SPIKE_FLICKER)
 
@@ -3208,7 +3430,9 @@ def render_spike_layer(out_shape, view_x0, view_y0, view_w, view_h, stars, cfg):
                     _add_ring_flare(layer, cx, cy, ring2_radius_px, ring2_width_px, ring2_peak,
                                      flare_color_mult)
 
-    if sharpness < 100.0:
+    if sharpness > 100.0:
+        layer = _sharpen_layer_rgb(layer, sharpness, scale)
+    elif sharpness < 100.0:
         # Expressed in full-res pixels then scaled, same convention as
         # length/thickness, so Fit, 100% zoom and Process all soften by the
         # same real amount rather than an amount that depends on zoom.
@@ -3689,6 +3913,9 @@ class App:
         self._selected_star_key = None  # the ("auto"|"manual", id) currently
         # selected for editing, or None - drives which slider panel shows
         # (see _update_spike_mode_ui) and the dashed-circle highlight.
+        self._last_star_look = None  # the custom look last given to a star
+        # by hand (star panel) - the next star selected (Shift+Click) or
+        # spiked (Ctrl+Click) starts from it, see _inherit_star_look
 
         d_star = SPIKE_UNIFORM_DEFAULTS  # only used to seed the star-panel Vars' initial shape
         self.spike_star = {}
@@ -4071,8 +4298,8 @@ class App:
         self._add_slider(general_content, 6, "Color hue (each spike keeps its star's colour)",
                           self.spike_hue, self.spike_hue_label, -180, 180,
                           step=5, on_change=self._on_spike_slider)
-        self._add_slider(general_content, 8, "Sharpness (lower = softer, for long focal lengths)",
-                          self.spike_sharpness, self.spike_sharpness_label, 0, 100,
+        self._add_slider(general_content, 8, "Sharpness (100 = as drawn; lower = softer, higher = crisper)",
+                          self.spike_sharpness, self.spike_sharpness_label, 0, SPIKE_SHARPNESS_MAX,
                           step=5, on_change=self._on_spike_slider)
         self._add_slider(general_content, 10, "Natural variation (per-star length jitter)",
                           self.spike_variation, self.spike_variation_label, 0, 100,
@@ -4736,6 +4963,9 @@ class App:
             "twinkle": self.spike_twinkle.get(),
             "flare_symmetry": self.spike_flare_symmetry.get(),
             "rainbow_period": self.spike_rainbow_period.get(),
+            # a hand-given spike's look in Simple mode: the sliders as set
+            "hand_look": ({k: self.spike_uniform[k].get() for k in _ANCHOR_PARAM_KEYS}
+                          if self.spike_mode.get() == "uniform" else None),
         }
 
     def _uniform_anchors(self):
@@ -4750,7 +4980,11 @@ class App:
         maintain."""
         min_d = self.spike_uniform_min_diam.get()
         full = {k: self.spike_uniform[k].get() for k in _ANCHOR_PARAM_KEYS}
-        zero = {k: (full[k] if k in _SPIKE_GEOMETRY_KEYS else 0.0) for k in _ANCHOR_PARAM_KEYS}
+        # Geometry, and the rays' colour (rainbow, colour saturation) are a
+        # look, not a strength: they stay as set at every size - fading
+        # them with the rest left small stars' spikes white and only the
+        # big ones coloured. Their strength still fades in via intensity.
+        zero = {k: (full[k] if k in _SPIKE_UNIFORM_KEPT_KEYS else 0.0) for k in _ANCHOR_PARAM_KEYS}
         return [
             {"diam": min_d, **zero},
             {"diam": min_d * SPIKE_UNIFORM_REF_MULT, **full},
@@ -4790,6 +5024,7 @@ class App:
         self._spike_forced.clear()
         self._spike_manual.clear()
         self._spike_star_overrides.clear()
+        self._last_star_look = None
         self._deselect_star()
         if self.loaded:
             self._schedule_spike_preview()
@@ -4855,6 +5090,8 @@ class App:
         self.spike_variation.set(g["variation"])
         self.spike_twinkle.set(g["twinkle"])
         self.spike_rotation.set(g["rotation"])
+        if "rainbow_period" in g:
+            self.spike_rainbow_period.set(g["rainbow_period"])
         self._update_all_labels()
         self._on_spike_slider()
         report = sw["report"]
@@ -5030,6 +5267,19 @@ class App:
         min_diameter = anchors_sorted[0]["diam"]
         return _interp_anchor_params(anchors_sorted, max(fwhm, min_diameter))
 
+    def _typical_amplitude(self, fwhm):
+        """An amplitude for a manual star in the same units and range as the
+        detected ones (they come from findstar/DAO, not from pixel values):
+        the median of detected stars of about this size, so its spike is as
+        bright as theirs - a fixed 1.0 made it brighter or dimmer than its
+        neighbours depending on the detector's scale."""
+        amps = [a for (_x, _y, f, a, _c) in self._stars if 0.75 * fwhm <= f <= 1.33 * fwhm]
+        if len(amps) < 3:
+            amps = [a for (_x, _y, f, a, _c) in self._stars if f >= 0.5 * fwhm]
+        if not amps:
+            amps = [a for (_x, _y, _f, a, _c) in self._stars]
+        return float(np.median(amps)) if amps else 1.0
+
     def _star_lookup(self, key):
         """(x, y, fwhm, amp, color) for a ("auto"|"manual", id) key, or
         None if it no longer exists (e.g. a manual star that got deleted
@@ -5044,7 +5294,43 @@ class App:
                 return (x, y, fwhm, amp, color)
         return None
 
-    def _select_star(self, key):
+    def _auto_spike_visible(self, i):
+        """Whether detected star i currently shows a spike one can see.
+        Above the cutoff isn't enough: in Simple mode a star just over the
+        Minimum diameter gets only the faint start of the size ramp - next
+        to nothing - and Ctrl+Click on it switched that invisible spike
+        OFF (so nothing appeared, and a look given to it later stayed
+        hidden) instead of giving it a proper one."""
+        if i in self._spike_disabled:
+            return False
+        key = ("auto", i)
+        if i in self._spike_forced or key in self._spike_star_overrides:
+            return True
+        cfg = self._spike_config()
+        anchors_sorted = sorted(cfg["anchors"], key=lambda a: a["diam"])
+        fwhm = self._stars[i][2]
+        if fwhm < anchors_sorted[0]["diam"]:
+            return False
+        p = _interp_anchor_params(anchors_sorted, fwhm)
+        return p["intensity"] >= SPIKE_VISIBLE_INTENSITY
+
+    def _give_star_look(self, key, look):
+        """Sets a star's own look - which also means the user wants its
+        spike: a detected star switched off earlier is switched back on."""
+        self._spike_star_overrides[key] = look
+        if key[0] == "auto":
+            self._spike_disabled.discard(key[1])
+
+    def _inherit_star_look(self, key):
+        """Gives a star without a look of its own the custom look the user
+        last set on a star, so a series of stars edited by hand all get the
+        same spike without redoing the sliders each time. True if it did."""
+        if self._last_star_look is None or key in self._spike_star_overrides:
+            return False
+        self._give_star_look(key, dict(self._last_star_look))
+        return True
+
+    def _select_star(self, key, inherit=True):
         """Selects a star for individual editing (Shift+Click): shows its
         current look (its override if one exists, else the size-based look
         it's currently rendering with) in the star-panel sliders, without
@@ -5054,16 +5340,33 @@ class App:
         if star is None:
             return
         _x, _y, fwhm, _amp, _color = star
+        inherited = (inherit and key != self._selected_star_key
+                     and self._inherit_star_look(key))
         self._selected_star_key = key
         override = self._spike_star_overrides.get(key)
-        values = override if override is not None else self._current_look_for_fwhm(fwhm)
+        if override is not None:
+            self._last_star_look = dict(override)
+        forced = key[0] == "manual" or key[1] in self._spike_forced
+        if override is not None:
+            values = override
+        elif forced:
+            # what it renders with: the values set for the other stars
+            cfg = self._spike_config()
+            anchors_sorted = sorted(cfg["anchors"], key=lambda a: a["diam"])
+            fwhm = _effective_spike_fwhm(fwhm, True, None, anchors_sorted)
+            values = _hand_spike_look(fwhm, anchors_sorted, cfg["hand_look"])
+        else:
+            values = self._current_look_for_fwhm(fwhm)
         for k in _ANCHOR_PARAM_KEYS:
             self.spike_star[k].set(values[k])
-        state = "custom look" if override is not None else "size-based look"
+        state = ("look of the previous star" if inherited else
+                 "custom look" if override is not None else "size-based look")
         self.spike_star_info.set(f"Editing star (fwhm ≈ {fwhm:.1f}px) - showing its {state}")
         self._update_all_labels()
         self._update_spike_mode_ui()
         self._redraw_canvas()
+        if inherited and self.loaded:
+            self._schedule_spike_preview()
 
     def _deselect_star(self):
         if self._selected_star_key is None:
@@ -5079,7 +5382,8 @@ class App:
         if self._selected_star_key is None:
             return
         had_override = self._spike_star_overrides.pop(self._selected_star_key, None) is not None
-        self._select_star(self._selected_star_key)
+        self._last_star_look = None   # the next star must not get it back
+        self._select_star(self._selected_star_key, inherit=False)
         if had_override:
             self._schedule_spike_preview()
 
@@ -5091,8 +5395,9 @@ class App:
         self._update_all_labels()
         if self._selected_star_key is None:
             return
-        self._spike_star_overrides[self._selected_star_key] = {
-            k: self.spike_star[k].get() for k in _ANCHOR_PARAM_KEYS}
+        self._give_star_look(self._selected_star_key, {
+            k: self.spike_star[k].get() for k in _ANCHOR_PARAM_KEYS})
+        self._last_star_look = dict(self._spike_star_overrides[self._selected_star_key])
         if not self.loaded:
             return
         self._schedule_spike_preview()
@@ -5376,7 +5681,7 @@ class App:
         ox, oy = cw / 2 - disp_w / 2, ch / 2 - disp_h / 2
         return (fx - x0) * disp_w / crop_w + ox, (fy - y0) * disp_h / crop_h + oy
 
-    def _find_nearby_star(self, fx, fy):
+    def _find_nearby_star(self, fx, fy, radius=10.0):
         """Nearest detected or manually-added star within a small, fixed
         hit radius of (fx, fy), as ("auto", index) | ("manual", manual_id),
         or None. The manual half is that star's stable id (see
@@ -5392,7 +5697,7 @@ class App:
         user actually clicked. A fixed small radius means only a click
         genuinely close to a star's position hits it; anything else adds a
         new manual spike exactly at the click, as intended."""
-        HIT_RADIUS_PX = 10.0
+        HIT_RADIUS_PX = radius
         best, best_d = None, None
         for i, (x, y, _fwhm, _amp, _color) in enumerate(self._stars):
             d = ((x - fx) ** 2 + (y - fy) ** 2) ** 0.5
@@ -5453,9 +5758,29 @@ class App:
                              f"canvas={cw}x{ch} zoom_mode={self.zoom_mode} "
                              f"zoom_pct={self.zoom_pct:.4f} -> outside the displayed image, ignored")
             return
-        hit = self._find_nearby_star(fx, fy)
+        hit = None
         on_ray = False
-        if hit is None:
+        snap = None
+        if self._pristine_full is not None:
+            # A click rarely lands on a star's exact centre (at Fit zoom a
+            # screen pixel is several image px): find the star it meant -
+            # the brightest one within ~12 screen px - FIRST. Matching the
+            # list by the click point alone picked whatever listed star was
+            # nearest, in a dense field often a faint neighbour of the star
+            # meant (whose toggle showed nothing), so the click seemed to
+            # do nothing. A listed star counts only if it IS that star.
+            search_r = float(np.clip(12.0 / max(self.zoom_pct, 1e-6), 4.0, 40.0))
+            try:
+                snap = snap_to_star(self._pristine_full, fx, fy, search_r)
+            except Exception as e:
+                self.worker.log(f"frankSpikes: star snap failed: {e}")
+                snap = None
+            if snap is not None:
+                hit = self._find_nearby_star(snap[0], snap[1],
+                                             radius=max(3.0, 0.5 * snap[2]))
+        if snap is None:
+            hit = self._find_nearby_star(fx, fy)
+        if hit is None and snap is None:
             # Not on a star itself - maybe on one of its spikes, far from
             # it: that removes the spike (handy for a false positive whose
             # rays are the only obvious thing on screen).
@@ -5484,23 +5809,37 @@ class App:
                 # A star findstar detected can still be below the current
                 # min-diameter threshold, so "is it currently showing a
                 # spike" depends on more than just the disabled set.
-                showing = on_ray or (i not in self._spike_disabled and
-                                     (fwhm >= self._spike_min_diameter() or i in self._spike_forced))
+                showing = on_ray or self._auto_spike_visible(i)
                 if showing:
                     self._spike_disabled.add(i)
                     self._spike_forced.discard(i)
                 else:
                     self._spike_disabled.discard(i)
                     self._spike_forced.add(i)
+                    self._inherit_star_look(("auto", i))
         else:
             default_fwhm = max(3.0, self._spike_min_diameter() * 1.5)
+            mx, my, color, where = fx, fy, (1.0, 1.0, 1.0), "exactly at the click (no star there)"
+            full = self._pristine_full
+            if full is not None:
+                if snap is not None:
+                    mx, my, sfwhm = snap
+                    default_fwhm = max(default_fwhm, sfwhm)
+                    try:
+                        color = sample_star_color(full, mx, my, sfwhm)
+                    except Exception:
+                        color = (1.0, 1.0, 1.0)
+                    where = (f"on the star's centre ({mx:.1f},{my:.1f}), "
+                             f"{math.hypot(mx - fx, my - fy):.1f}px from the click")
             self._manual_id_counter += 1
             self._spike_manual.append(
-                (self._manual_id_counter, fx, fy, default_fwhm, 1.0, (1.0, 1.0, 1.0)))
+                (self._manual_id_counter, mx, my, default_fwhm,
+                 self._typical_amplitude(default_fwhm), color))
+            self._inherit_star_look(("manual", self._manual_id_counter))
             self.worker.log(f"frankSpikes: Ctrl+Click at screen ({event.x},{event.y}) "
                              f"canvas={cw}x{ch} zoom_mode={self.zoom_mode} "
                              f"zoom_pct={self.zoom_pct:.4f} -> full-res ({fx:.1f},{fy:.1f}) "
-                             f"- added a NEW manual spike exactly there")
+                             f"- added a NEW manual spike {where}")
         self._schedule_spike_preview()
         if self.zoom_mode == "manual":
             self._schedule_hires_fetch()
@@ -5914,6 +6253,7 @@ class App:
                     self._spike_manual = []
                     self._manual_id_counter = 0
                     self._spike_star_overrides = {}
+                    self._last_star_look = None
                     self._selected_star_key = None
                     self.loaded = True
                     self._siril_busy = False
